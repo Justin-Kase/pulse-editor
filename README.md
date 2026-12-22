@@ -1,0 +1,115 @@
+# Pulse Editor — Waldorf Pulse / Pulse+ editor & librarian (CLAP + VST3)
+
+A DAW plugin that controls a **Waldorf Pulse / Pulse+** (1st gen, OS 2.0) hardware
+synth the same way you'd use a soft synth: every panel parameter is a plugin
+parameter, patch state is saved with the project and re-sent to the hardware on
+load ("total recall"), and the librarian talks SysEx to the unit's 40 user slots.
+
+Written in **Rust** with [nih-plug](https://github.com/robbert-vdh/nih-plug).
+One codebase exports **CLAP** (primary) and **VST3**, plus a standalone app for
+setup/testing. Same toolchain as [rc505-clap](https://github.com/Justin-Kase/rc505-clap).
+
+Everything the plugin does is derived from the official
+[Pulse User's Manual v2.0](reference/pulse_manual_v2_0_eng.pdf) — the
+Control Change table (Appendix B) and the SysEx format (Appendix C). The
+machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-implementation.md).
+
+> The plugin produces **no audio**. Patch the Pulse's outputs into your interface;
+> this plugin only moves MIDI.
+
+---
+
+## Status / roadmap
+
+| Phase | Feature | State |
+|---|---|---|
+| 0 | Repo, README, MIDI implementation spec extracted from the manual | ✅ |
+| 1 | Parameter model: all 68 program parameters + 5 globals as nih-plug params, CC-out on change | ⬜ |
+| 1 | MIDI I/O: direct CoreMIDI/WinMM/ALSA port via `midir` (bidirectional) **or** host-routed MIDI out | ⬜ |
+| 1 | Pulse → plugin sync: incoming CC and Program Dump update the UI (knob on the hardware moves the knob in the plugin) | ⬜ |
+| 2 | SysEx: Program Dump / Bulk Dump / Global Dump encode+decode with checksum; dump requests | ⬜ |
+| 2 | Total Recall: on project load send Program Dump to the edit buffer, then optional Controller Dump request to verify | ⬜ |
+| 3 | Librarian: request bank (P.1–P.40) / single patch, send bank / patch, drag between slots, write to user memory | ⬜ |
+| 3 | Patch files: `.syx` import/export, library folder browser, patch name + category stored in the plugin (the Pulse has no names) | ⬜ |
+| 4 | GUI (egui, via nih-plug's egui adapter) laid out like the hardware front panel: OSC1 / OSC2 / OSC3 / MIX / LFO / ENV1 / ENV2 / MOD matrix / VCF / VCA / ARP / GLB | ⬜ |
+| 4 | Section locks + randomizer, compare, init patch | ⬜ |
+| 5 | Pulse+ only: External Signal Level, CV2 Source/Amount, CV/Gate interface parameters | ⬜ |
+| 5 | Polyphony/stack dump (multiple Pulses) | ⬜ |
+| 6 | Pulse 2 patch import (format differs — convert what maps, flag what doesn't) | ⬜ |
+
+## What the hardware exposes (and so what the plugin covers)
+
+**Program parameters — 68 bytes, all also reachable by CC (14–63, 102–119):**
+
+- **OSC 1 / 2 / 3** — Semitone (−48…+48), Tune (−32…+31), Shape (Pulse / Saw / Tri; OSC2 adds Cross Mod), PW (OSC1/2), OSC2 Keytrack & Sync
+- **MIX** — Osc1 / Osc2 / Osc3 / Noise level; External Signal level (Pulse+)
+- **LFO 1** — Speed, Shape (Sine, Tri, Saw, Pulse, S&H, Tri/Saw/Pulse synced to MIDI clock); **LFO 2** — Speed, Delay
+- **ENV 1 / ENV 2** — ADSR, Keytrack (−64…+63), Trigger mode (Single 1/2, Retrigger 1/2)
+- **MOD** — 4 modulation units, each Source (16) × Amount (−64…+63) × Destination (16); Pitch Mod source/amount; Portamento time/mode; Pitchbend scale (0–24)
+- **VCF** — Cutoff, Keytrack, Env1 Sens, Velo Sens, Cutoff Mod source/amount, Resonance
+- **VCA** — Volume, Velo Sens, Panning
+- **ARP** — Active/On/Hold, Range 1–10, Clock (1/1…1/32 straight/triplet/dotted + rhythm patterns r1–r16), Tempo (ext / 48–300 BPM), Mode (Up/Down/Alt/Random/Assign ×3)
+
+**Global parameters (SysEx only):** Startup program, Master tune 430–450 Hz, Control X CC#, MIDI channel / Omni / Arp-out variants, Device ID.
+**Pulse+ CV/Gate:** channel, CV in adjust/transpose, gate in/out polarity, CV out curve/adjust/offset.
+
+Full byte/CC tables → [`docs/midi-implementation.md`](docs/midi-implementation.md).
+
+## Architecture
+
+```
+┌──────────────┐  nih-plug params   ┌──────────────┐   CC / SysEx    ┌─────────┐
+│  DAW / host  │◄──────────────────►│ pulse-editor │◄───────────────►│  Pulse  │
+│ (automation, │  state blob (patch │  (Rust)      │  midir port or  │ Pulse+  │
+│  save/load)  │  + librarian)      │              │  host MIDI out  │         │
+└──────────────┘                    └──────────────┘                 └─────────┘
+```
+
+- `src/params.rs` — one `IntParam`/`EnumParam` per Pulse parameter, each tagged with its CC number and dump byte offset (single source of truth, generated from the spec table).
+- `src/sysex.rs` — pure encode/decode for every dump type in Appendix C, with the 7‑bit checksum. Unit-tested against byte layouts from the manual.
+- `src/midi_io.rs` — `midir` in/out ports selected from the GUI; falls back to the host's MIDI output when "Host routing" is chosen. Rate-limits SysEx (the Pulse's MIDI buffer is small) and coalesces CC bursts during automation.
+- `src/librarian.rs` — 99-slot bank model (1–40 user, 41–99 factory read-only), `.syx` I/O, library folder scan.
+- `src/gui/` — egui panel mirroring the front-panel matrix.
+- `xtask` — `cargo xtask bundle pulse-editor --release` → `.clap` / `.vst3` / standalone.
+
+**Why direct MIDI ports instead of only host routing?** Total recall needs to
+transmit on project load and the editor needs to *receive* from the Pulse for
+bidirectional knobs; most hosts don't give a plugin an input from an external
+MIDI device. Host routing stays as an option for people who want everything in
+one MIDI track (and to avoid the Windows exclusive-port problem).
+
+## Build
+
+```sh
+rustup default stable
+cargo test                                   # sysex + param-table tests
+cargo xtask bundle pulse-editor --release    # → target/bundled/Pulse Editor.{clap,vst3}
+```
+
+macOS install:
+
+```sh
+cp -r "target/bundled/Pulse Editor.clap" ~/Library/Audio/Plug-Ins/CLAP/
+cp -r "target/bundled/Pulse Editor.vst3" ~/Library/Audio/Plug-Ins/VST3/
+```
+
+## Hardware setup
+
+1. Pulse MIDI In ← interface Out, Pulse MIDI Out → interface In (needed for
+   bidirectional editing and bank requests). Use an interface with proper SysEx support.
+2. Set the Pulse's **Device ID** (GLB) — default 0; the plugin matches it.
+3. In your DAW, **filter the Pulse's MIDI input** from the track that hosts the
+   plugin, or you'll create a CC loop.
+4. On Windows the plugin can't share a port with the DAW: disable the Pulse ports
+   in the DAW's MIDI settings if the plugin opens them directly.
+
+## Requirements
+
+- Waldorf Pulse / Pulse+ with OS ≥ 2.0 (needed for Controller Dump and stacking)
+- macOS 11+ (Universal) / Windows 10+ / Linux, CLAP or VST3 host
+- Rust stable toolchain
+
+## License
+
+MIT. Not affiliated with Waldorf Music. The manual in `reference/` is © Waldorf
+Electronics and included for reference only.
