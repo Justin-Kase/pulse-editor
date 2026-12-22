@@ -9,6 +9,7 @@ fn make(s: &'static ParamSpec) -> IntParam {
     let (lo, hi) = s.raw_range();
     IntParam::new(s.name, s.default_raw() as i32, IntRange::Linear { min: lo as i32, max: hi as i32 })
         .with_value_to_string(Arc::new(move |v| s.display(v.clamp(0, 127) as u8)))
+        .with_string_to_value(Arc::new(move |t| s.parse(t).map(|r| r as i32)))
 }
 
 #[derive(Params)]

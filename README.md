@@ -93,6 +93,12 @@ cp -r "target/bundled/Pulse Editor.clap" ~/Library/Audio/Plug-Ins/CLAP/
 cp -r "target/bundled/Pulse Editor.vst3" ~/Library/Audio/Plug-Ins/VST3/
 ```
 
+## Validation
+
+`clap-validator validate "target/bundled/Pulse Editor.clap"` — all plugin-specific
+tests pass. The 4 `state-*` failures reported by clap-validator 0.4.1 also occur on
+other current nih-plug (git master) plugins and are not specific to this code.
+
 ## Hardware setup
 
 1. Pulse MIDI In ← interface Out, Pulse MIDI Out → interface In (needed for

@@ -106,6 +106,30 @@ impl ParamSpec {
     }
 }
 
+impl ParamSpec {
+    /// Inverse of `display`: parse user text back to a raw value.
+    pub fn parse(&self, text: &str) -> Option<u8> {
+        let t = text.trim();
+        let (lo, hi) = self.raw_range();
+        let raw: i32 = match self.kind {
+            Kind::Unipolar | Kind::Range(_, _) => t.parse().ok()?,
+            Kind::RangePlusOne(_, _) => t.parse::<i32>().ok()? - 1,
+            Kind::Bipolar | Kind::Bipolar32 | Kind::Semitone => t.trim_start_matches('+').parse::<i32>().ok()? + 64,
+            Kind::Pan => {
+                let u = t.to_ascii_uppercase();
+                if u == "C" { 64 }
+                else if let Some(n) = u.strip_prefix('L') { 64 - n.parse::<i32>().ok()? }
+                else if let Some(n) = u.strip_prefix('R') { 64 + n.parse::<i32>().ok()? }
+                else { t.parse::<i32>().ok()? }
+            }
+            Kind::ModSource => MOD_SOURCES.iter().position(|l| l.eq_ignore_ascii_case(t)).map(|i| i as i32).or_else(|| t.parse().ok())?,
+            Kind::ModDest => MOD_DESTS.iter().position(|l| l.eq_ignore_ascii_case(t)).map(|i| i as i32).or_else(|| t.parse().ok())?,
+            Kind::Enum => self.labels.iter().position(|l| l.eq_ignore_ascii_case(t)).map(|i| i as i32).or_else(|| t.parse().ok())?,
+        };
+        Some(raw.clamp(lo as i32, hi as i32) as u8)
+    }
+}
+
 pub const PARAMS: [ParamSpec; NUM_PARAMS] = [
     ParamSpec { id: "osc1_semitone", name: "Osc1 Semitone", cc: 32, dump_byte: 6, kind: Kind::Semitone, labels: &[] },
     ParamSpec { id: "osc1_tune", name: "Osc1 Tune", cc: 33, dump_byte: 7, kind: Kind::Bipolar32, labels: &[] },
@@ -219,5 +243,15 @@ mod tests {
         assert_eq!(by_cc(103).unwrap().display(9), "10");
         assert_eq!(by_cc(25).unwrap().display(4), "S&H");
         assert_eq!(by_cc(108).unwrap().display(15), "Control X");
+    }
+
+    #[test]
+    fn parse_inverts_display() {
+        for p in PARAMS.iter() {
+            let (lo, hi) = p.raw_range();
+            for raw in lo..=hi {
+                assert_eq!(p.parse(&p.display(raw)), Some(raw), "{} raw {}", p.id, raw);
+            }
+        }
     }
 }
