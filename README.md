@@ -19,6 +19,8 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 
 ---
 
+![Pulse Editor GUI](docs/screenshot.png)
+
 ## Status / roadmap
 
 | Phase | Feature | State |
@@ -26,7 +28,7 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 | 0 | Repo, README, MIDI implementation spec extracted from the manual | ✅ |
 | 1 | Parameter model: all 68 program parameters as nih-plug params (`src/spec.rs` table), CC-out on change | ✅ |
 | 1 | MIDI I/O: direct CoreMIDI/WinMM/ALSA port via `midir` (bidirectional) **or** host-routed MIDI out | ✅ (port selection UI pending) |
-| 1 | Pulse → plugin sync: incoming CC and Program Dump land in `hw_values` mirror (GUI pushes them into host params in Phase 4) | 🟡 |
+| 1 | Pulse → plugin sync: incoming CC and Program Dump land in `hw_values` mirror (GUI pushes them into host params in Phase 4 ✅ (egui panel: knobs, dropdowns, port selection, hardware→host sync, Send/Request/Init)) | 🟡 |
 | 2 | SysEx: Program Dump / Bulk Dump / Global / CV-Gate / Polyphony encode+decode with checksum; all dump requests (`src/sysex.rs`, unit-tested) | ✅ |
 | 2 | Total Recall: on activate send Program Dump to the edit buffer (+ CCs on host out) | ✅ (hardware-untested) |
 | 3 | Librarian: request bank (P.1–P.40) / single patch, send bank / patch, drag between slots, write to user memory | ⬜ |

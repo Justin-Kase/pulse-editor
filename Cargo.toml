@@ -21,6 +21,7 @@ standalone = ["nih_plug/standalone"]
 
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 midir = "0.10"
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }

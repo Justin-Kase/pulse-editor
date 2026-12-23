@@ -6,6 +6,7 @@
 //! output or directly to a MIDI port via `midir`. Incoming CCs / Program Dumps
 //! from the Pulse update the parameters (bidirectional editing).
 
+pub mod gui;
 pub mod midi_io;
 pub mod params;
 pub mod spec;
@@ -97,6 +98,16 @@ impl Plugin for PulseEditor {
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        let shared = Arc::new(gui::Shared {
+            midi: self.midi.clone(),
+            hw_values: self.hw_values.clone(),
+            hw_dirty: self.hw_dirty.clone(),
+            recall_pending: self.recall_pending.clone(),
+        });
+        gui::create(self.params.clone(), shared)
     }
 
     fn initialize(&mut self, _layout: &AudioIOLayout, _cfg: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {

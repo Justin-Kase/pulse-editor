@@ -161,6 +161,8 @@ pub struct PulseParams {
     #[id = "cv2_amount"]
     pub cv2_amount: IntParam,
 
+    #[persist = "editor_state"]
+    pub editor_state: std::sync::Arc<nih_plug_egui::EguiState>,
     #[persist = "midi_out_port"]
     pub midi_out_port: parking_lot::RwLock<String>,
     #[persist = "midi_in_port"]
@@ -243,6 +245,7 @@ impl Default for PulseParams {
             ext_level: make(&spec::PARAMS[65]),
             cv2_source: make(&spec::PARAMS[66]),
             cv2_amount: make(&spec::PARAMS[67]),
+            editor_state: crate::gui::default_state(),
             midi_out_port: parking_lot::RwLock::new(String::new()),
             midi_in_port: parking_lot::RwLock::new(String::new()),
             patch_name: parking_lot::RwLock::new("Init".into()),
