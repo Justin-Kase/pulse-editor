@@ -23,6 +23,8 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 
 ![Librarian](docs/librarian.png)
 
+![Setup](docs/setup.png)
+
 ## Status / roadmap
 
 | Phase | Feature | State |
@@ -37,8 +39,8 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 | 3 | Patch files: `.syx` import (bulk or edit-buffer dumps) / export bank + edit buffer, library folder browser, patch names stored in the plugin (the Pulse has no names) | ✅ |
 | 4 | GUI (egui): replica of the Pulse+ front panel — MOD SOURCES / DESTINATIONS tables, 7‑segment display, Shift / Mode / scroll keys, parameter matrix with row LEDs and white/orange (Shift) legends, six pots bound to the lit row | ✅ |
 | 4 | Init patch ✅ · compare, randomizer, section locks | 🟡 |
-| 5 | Pulse+ only: External Signal Level, CV2 Source/Amount, CV/Gate interface parameters | ⬜ |
-| 5 | Polyphony/stack dump (multiple Pulses) | ⬜ |
+| 5 | Pulse+ only: External Signal Level (MIX row), CV2 Source/Amount (GLB row), CV/Gate interface parameters (Setup window, dump request/send) | ✅ (hardware-untested) |
+| 5 | Global dump (startup program, master tune, Control X, MIDI channel mode, Device ID) and Polyphony/stack dump (stack size, unit position) in the Setup window; "Request everything" = All Dump; setup persisted with the project (`src/setup.rs`) | ✅ (hardware-untested) |
 | 6 | Pulse 2 patch import (format differs — convert what maps, flag what doesn't) | ⬜ |
 
 ## What the hardware exposes (and so what the plugin covers)
@@ -73,6 +75,7 @@ Full byte/CC tables → [`docs/midi-implementation.md`](docs/midi-implementation
 - `src/params.rs` — one nih-plug `IntParam` per row (raw 0–127, so host automation == hardware value), plus MIDI channel / device ID / port choice / patch name / librarian bank as persisted state.
 - `src/sysex.rs` — pure encode/decode for every dump type in Appendix C, with the 7‑bit checksum. Unit-tested against byte layouts from the manual.
 - `src/midi_io.rs` — `midir` in/out ports selected from the GUI; optionally also mirrors CCs to the host's MIDI output.
+- `src/setup.rs` — Global / CV-Gate / Polyphony device setup model + display helpers.
 - `src/library.rs` — 40-slot user bank (names + data) saved with the project, `.syx` import/export, library folder scan.
 - `src/gui.rs` — egui replica of the front panel + librarian window; also drains hardware→plugin values into host params (nih-plug only allows that on the GUI thread).
 - `src/lib.rs` — plugin glue: CC out on change, CC/SysEx in, total recall on activate.
@@ -115,6 +118,7 @@ The panel works like the hardware:
 - **MOD SOURCES / DESTINATIONS** highlight the selected modulation slot's routing (MOD row → Select).
 - The display shows the last edited value, the MIDI LED shows real in/out traffic.
 - Bottom strip: patch name, **To Pulse / From Pulse** ports, **Host MIDI out**, **Send patch** (program dump → edit buffer), **Request patch** (controller dump), **Library**, **Init**.
+- **Setup**: Global (startup program, master tune, Control X, MIDI channel/omni/arp-out, Device ID), CV/Gate (Pulse+) and Polyphony stack parameters, each with Request / Send; "Request everything" pulls globals + all 40 programs.
 - **Library**: 40 user slots with Load / Save / Get / Send / ✕, Request/Send bank (paced 120 ms), `.syx` import from the library folder, export bank or edit buffer.
 
 ## Hardware setup

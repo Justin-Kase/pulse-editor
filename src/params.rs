@@ -171,6 +171,9 @@ pub struct PulseParams {
     pub patch_name: parking_lot::RwLock<String>,
     #[persist = "library"]
     pub library: parking_lot::RwLock<crate::library::Library>,
+    /// Device setup (Global / CV-Gate / Polyphony dumps) — Phase 5.
+    #[persist = "device_setup"]
+    pub device_setup: parking_lot::RwLock<crate::setup::DeviceSetup>,
 }
 
 impl Default for PulseParams {
@@ -252,6 +255,7 @@ impl Default for PulseParams {
             midi_in_port: parking_lot::RwLock::new(String::new()),
             patch_name: parking_lot::RwLock::new("Init".into()),
             library: parking_lot::RwLock::new(crate::library::Library::default()),
+            device_setup: parking_lot::RwLock::new(crate::setup::DeviceSetup::default()),
         }
     }
 }

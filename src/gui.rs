@@ -17,7 +17,9 @@ use crate::library::{Slot as LibSlot, SLOTS};
 use crate::midi_io::{self, MidiIo};
 use crate::params::PulseParams;
 use crate::spec::{self, Kind, ParamSpec, MOD_DESTS, MOD_SOURCES};
+use crate::setup::{self, DeviceSetup};
 use crate::sysex;
+use crate::HwMsg;
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -53,7 +55,7 @@ pub struct Shared {
     pub hw_values: Arc<[AtomicI32; spec::NUM_PARAMS]>,
     pub hw_dirty: Arc<AtomicBool>,
     pub recall_pending: Arc<AtomicBool>,
-    pub dumps: crossbeam_channel::Receiver<(u8, bool, sysex::ProgramData)>,
+    pub dumps: crossbeam_channel::Receiver<crate::HwMsg>,
     pub midi_activity: Arc<AtomicU32>,
 }
 
@@ -75,6 +77,7 @@ struct GuiState {
     popup: Option<(Id, Rect)>,
     /// Librarian window.
     library_open: bool,
+    setup_open: bool,
     /// Pending slot requests / sends, paced so the Pulse is not flooded.
     queue: std::collections::VecDeque<Job>,
     next_job_at: f64,
@@ -107,6 +110,7 @@ impl Default for GuiState {
             display_at: 0.0,
             popup: None,
             library_open: std::env::var_os("PULSE_EDITOR_SHOW_LIBRARY").is_some(), // debug/screenshot aid
+            setup_open: std::env::var_os("PULSE_EDITOR_SHOW_SETUP").is_some(),
             queue: Default::default(),
             next_job_at: 0.0,
             last_activity: 0,
@@ -357,20 +361,44 @@ fn draw(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter
     intake_dumps(params, shared, state);
     run_jobs(params, shared, state, now);
     librarian(ui, params, shared, setter, state, now);
+    setup_window(ui, params, shared, state);
 }
 
 /// Store program dumps that arrived from the hardware into the library.
 fn intake_dumps(params: &PulseParams, shared: &Shared, state: &mut GuiState) {
-    while let Ok((program, bulk, data)) = shared.dumps.try_recv() {
-        let mut lib = params.library.write();
-        if bulk {
-            lib.store_from_hardware(program, &data);
-            state.status = format!("received P.{:02}", program + 1);
-        } else if let Some(slot) = state.capture_slot.take() {
-            lib.store_from_hardware(slot as u8, &data);
-            state.status = format!("received edit buffer → P.{:02}", slot + 1);
-        } else {
-            state.status = "received edit buffer".into();
+    while let Ok(msg) = shared.dumps.try_recv() {
+        match msg {
+            HwMsg::Program(program, bulk, data) => {
+                let mut lib = params.library.write();
+                if bulk {
+                    lib.store_from_hardware(program, &data);
+                    state.status = format!("received P.{:02}", program + 1);
+                } else if let Some(slot) = state.capture_slot.take() {
+                    lib.store_from_hardware(slot as u8, &data);
+                    state.status = format!("received edit buffer → P.{:02}", slot + 1);
+                } else {
+                    state.status = "received edit buffer".into();
+                }
+            }
+            HwMsg::Global(g) => {
+                let mut d = params.device_setup.write();
+                d.global = g;
+                d.global_known = true;
+                state.status = "received global dump".into();
+            }
+            HwMsg::CvGate(c) => {
+                let mut d = params.device_setup.write();
+                d.cvgate = c;
+                d.cvgate_known = true;
+                state.status = "received CV/Gate dump".into();
+            }
+            HwMsg::Polyphony { count_minus_one, id_minus_one } => {
+                let mut d = params.device_setup.write();
+                d.stack_count = count_minus_one + 1;
+                d.stack_position = id_minus_one + 1;
+                d.poly_known = true;
+                state.status = "received polyphony dump".into();
+            }
         }
     }
 }
@@ -1060,6 +1088,9 @@ fn utility_strip(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &Pa
     if ui.selectable_label(state.library_open, "Library").clicked() {
         state.library_open = !state.library_open;
     }
+    if ui.selectable_label(state.setup_open, "Setup").on_hover_text("Global / CV-Gate / Polyphony parameters").clicked() {
+        state.setup_open = !state.setup_open;
+    }
     if ui.button("Init").clicked() {
         for i in 0..spec::NUM_PARAMS {
             set(params.program_param(i), setter, spec::PARAMS[i].default_raw() as i32);
@@ -1105,4 +1136,183 @@ fn port_combo(
             }
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Setup window: Global, CV/Gate (Pulse+), Polyphony stack — Phase 5
+// ---------------------------------------------------------------------------
+
+fn setup_window(ui: &mut Ui, params: &PulseParams, shared: &Shared, state: &mut GuiState) {
+    if !state.setup_open {
+        return;
+    }
+    let dev = params.device_id.value() as u8;
+    let mut open = true;
+    egui::Window::new("Setup — Global · CV/Gate (Pulse+) · Polyphony")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_pos(Pos2::new(40.0, 20.0))
+        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5, ORANGE)))
+        .show(ui.ctx(), |ui| {
+            ui.visuals_mut().override_text_color = Some(SILK);
+            ui.spacing_mut().slider_width = 180.0;
+            let mut d: DeviceSetup = params.device_setup.read().clone();
+            let before = d.clone();
+            ui.horizontal_top(|ui| {
+                // ---- Global ----
+                ui.vertical(|ui| {
+                    ui.colored_label(ORANGE, "GLOBAL");
+                    ui.colored_label(SILK_DIM, if d.global_known { "from hardware" } else { "not yet read from hardware" });
+                    egui::Grid::new("glb").num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
+                        let mut sp = d.global.startup_program as i32 + 1;
+                        ui.label("Startup program");
+                        ui.add(egui::Slider::new(&mut sp, 1..=100).custom_formatter(|v, _| if v as i32 == 100 { "P.rn (random)".into() } else { format!("P.{:02}", v as i32) }));
+                        d.global.startup_program = (sp - 1) as u8;
+                        ui.end_row();
+                        let mut mt = d.global.master_tune.clamp(54, 74) as i32;
+                        ui.label("Master tune");
+                        ui.add(egui::Slider::new(&mut mt, 54..=74).custom_formatter(|v, _| format!("{} Hz", setup::master_tune_hz(v as u8))));
+                        d.global.master_tune = mt as u8;
+                        ui.end_row();
+                        let mut cx = d.global.control_x as i32;
+                        ui.label("Control X");
+                        ui.add(egui::Slider::new(&mut cx, 0..=127).custom_formatter(|v, _| format!("CC {}", v as i32)));
+                        d.global.control_x = cx as u8;
+                        ui.end_row();
+                        let mut mc = d.global.midi_channel.min(33) as i32;
+                        ui.label("MIDI channel");
+                        ui.add(egui::Slider::new(&mut mc, 0..=33).custom_formatter(|v, _| setup::midi_channel_text(v as u8)));
+                        d.global.midi_channel = mc as u8;
+                        ui.end_row();
+                        let mut id = d.global.device_id.min(126) as i32;
+                        ui.label("Device ID");
+                        ui.add(egui::Slider::new(&mut id, 0..=126));
+                        d.global.device_id = id as u8;
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Request").clicked() {
+                            shared.midi.send(&sysex::simple_request(dev, sysex::Func::GlobalDumpRequest));
+                            state.status = "requested global dump".into();
+                        }
+                        if ui.button("Send").on_hover_text("Writes the Pulse's global parameters (incl. MIDI channel and Device ID!)").clicked() {
+                            shared.midi.send(&sysex::global_dump(dev, &d.global));
+                            state.status = "sent global dump".into();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.colored_label(SILK_DIM, "After changing MIDI channel / Device ID here,\nupdate the plugin's own Ch / ID to match.");
+                });
+                ui.separator();
+                // ---- CV/Gate ----
+                ui.vertical(|ui| {
+                    ui.colored_label(ORANGE, "CV / GATE  (Pulse+)");
+                    ui.colored_label(SILK_DIM, if d.cvgate_known { "from hardware" } else { "not yet read from hardware" });
+                    egui::Grid::new("cvg").num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
+                        let mut ch = d.cvgate.channel.min(16) as i32;
+                        ui.label("CV/Gate channel");
+                        ui.add(egui::Slider::new(&mut ch, 0..=16).custom_formatter(|v, _| if v as i32 == 0 { "off".into() } else { format!("{}", v as i32) }));
+                        d.cvgate.channel = ch as u8;
+                        ui.end_row();
+                        let mut a = d.cvgate.cv_in_adjust as i32 - 64;
+                        ui.label("CV in adjust");
+                        ui.add(egui::Slider::new(&mut a, -64..=63));
+                        d.cvgate.cv_in_adjust = (a + 64) as u8;
+                        ui.end_row();
+                        let mut t = d.cvgate.cv_in_transpose.min(72) as i32 - 36;
+                        ui.label("CV in transpose");
+                        ui.add(egui::Slider::new(&mut t, -36..=36).custom_formatter(|v, _| format!("{:+} st", v as i32)));
+                        d.cvgate.cv_in_transpose = (t + 36) as u8;
+                        ui.end_row();
+                        ui.label("Gate in polarity");
+                        enum_combo(ui, "gip", &mut d.cvgate.gate_in_polarity, &setup::GATE_IN_POLARITY);
+                        ui.end_row();
+                        ui.label("Gate out polarity");
+                        enum_combo(ui, "gop", &mut d.cvgate.gate_out_polarity, &setup::GATE_OUT_POLARITY);
+                        ui.end_row();
+                        ui.label("CV out curve");
+                        enum_combo(ui, "coc", &mut d.cvgate.cv_out_curve, &setup::CV_OUT_CURVE);
+                        ui.end_row();
+                        let mut oa = d.cvgate.cv_out_adjust as i32 - 64;
+                        ui.label("CV out adjust");
+                        ui.add(egui::Slider::new(&mut oa, -64..=63));
+                        d.cvgate.cv_out_adjust = (oa + 64) as u8;
+                        ui.end_row();
+                        let mut oo = d.cvgate.cv_out_offset as i32 - 64;
+                        ui.label("CV out offset");
+                        ui.add(egui::Slider::new(&mut oo, -64..=63));
+                        d.cvgate.cv_out_offset = (oo + 64) as u8;
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Request").clicked() {
+                            shared.midi.send(&sysex::simple_request(dev, sysex::Func::CvGateDumpRequest));
+                            state.status = "requested CV/Gate dump".into();
+                        }
+                        if ui.button("Send").clicked() {
+                            shared.midi.send(&sysex::cvgate_dump(dev, &d.cvgate));
+                            state.status = "sent CV/Gate dump".into();
+                        }
+                    });
+                });
+                ui.separator();
+                // ---- Polyphony ----
+                ui.vertical(|ui| {
+                    ui.colored_label(ORANGE, "POLYPHONY  (stacked Pulses)");
+                    ui.colored_label(SILK_DIM, if d.poly_known { "from hardware" } else { "not yet read from hardware" });
+                    egui::Grid::new("poly").num_columns(2).spacing(Vec2::new(10.0, 6.0)).show(ui, |ui| {
+                        let mut n = d.stack_count.clamp(1, 12) as i32;
+                        ui.label("Pulses in stack");
+                        ui.add(egui::Slider::new(&mut n, 1..=12));
+                        d.stack_count = n as u8;
+                        ui.end_row();
+                        let mut pos = d.stack_position.clamp(1, d.stack_count) as i32;
+                        ui.label("This unit is #");
+                        ui.add(egui::Slider::new(&mut pos, 1..=d.stack_count as i32));
+                        d.stack_position = pos as u8;
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Request").clicked() {
+                            shared.midi.send(&sysex::simple_request(dev, sysex::Func::PolyphonyDumpRequest));
+                            state.status = "requested polyphony dump".into();
+                        }
+                        if ui.button("Send").clicked() {
+                            shared.midi.send(&sysex::polyphony_dump(dev, d.stack_count - 1, d.stack_position - 1));
+                            state.status = "sent polyphony dump".into();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.colored_label(SILK_DIM, "Each unit in a stack needs its own Device ID.\nTo address all units at once set the plugin's\nDev ID to 127 (broadcast).");
+                    ui.add_space(12.0);
+                    ui.colored_label(ORANGE, "ALL DUMP");
+                    if ui.button("Request everything").on_hover_text("Global, polyphony, CV/Gate, then all 40 user programs").clicked() {
+                        shared.midi.send(&sysex::simple_request(dev, sysex::Func::GlobalDumpRequest));
+                        shared.midi.send(&sysex::simple_request(dev, sysex::Func::PolyphonyDumpRequest));
+                        shared.midi.send(&sysex::simple_request(dev, sysex::Func::CvGateDumpRequest));
+                        state.queue.extend((0..SLOTS).map(Job::Request));
+                        state.status = "requested all dumps".into();
+                    }
+                });
+            });
+            if d != before {
+                *params.device_setup.write() = d;
+            }
+            ui.separator();
+            ui.colored_label(SILK_DIM, &state.status);
+        });
+    state.setup_open = open;
+}
+
+fn enum_combo(ui: &mut Ui, id: &str, value: &mut u8, names: &[&str]) {
+    let cur = (*value as usize).min(names.len() - 1);
+    egui::ComboBox::from_id_salt(id).selected_text(names[cur]).width(150.0).show_ui(ui, |ui| {
+        for (i, n) in names.iter().enumerate() {
+            if ui.selectable_label(i == cur, *n).clicked() {
+                *value = i as u8;
+            }
+        }
+    });
 }

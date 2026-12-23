@@ -1,6 +1,7 @@
 //! Waldorf Pulse SysEx encode/decode (manual v2.0, Appendix C).
 
 use crate::spec::{DUMP_FIRST, NUM_PARAMS, PROGRAM_DUMP_LEN};
+use serde::{Deserialize, Serialize};
 
 pub const SOX: u8 = 0xF0;
 pub const EOX: u8 = 0xF7;
@@ -79,7 +80,7 @@ pub fn simple_request(device_id: u8, func: Func) -> Vec<u8> {
     m
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalParams {
     pub startup_program: u8, // 0..=99
     pub master_tune: u8,     // 54..=74 => 430..450 Hz
@@ -97,7 +98,7 @@ pub fn global_dump(device_id: u8, g: &GlobalParams) -> Vec<u8> {
     m
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CvGateParams {
     pub channel: u8,        // 0 off, 1..=16
     pub cv_in_adjust: u8,   // raw, display -64
@@ -118,6 +119,14 @@ pub fn cvgate_dump(device_id: u8, c: &CvGateParams) -> Vec<u8> {
     let chk = checksum(&m[5..=14]);
     m.push(chk);
     m.push(EOX);
+    m
+}
+
+/// Polyphony Parameter Dump ($0A): `count_minus_one` = number of stacked Pulses − 1 (0..=11),
+/// `id_minus_one` = this unit's position − 1. No checksum.
+pub fn polyphony_dump(device_id: u8, count_minus_one: u8, id_minus_one: u8) -> Vec<u8> {
+    let mut m = header(device_id, Func::PolyphonyDump);
+    m.extend([count_minus_one & 0x7F, id_minus_one & 0x7F, EOX]);
     m
 }
 
@@ -254,6 +263,13 @@ mod tests {
         assert_eq!(parse(&global_dump(0, &g), None).unwrap(), Incoming::Global(g.clone()));
         let c = CvGateParams { channel: 1, cv_in_adjust: 64, cv_in_transpose: 36, gate_in_polarity: 0, gate_out_polarity: 2, cv_out_curve: 1, cv_out_adjust: 64, cv_out_offset: 64 };
         assert_eq!(parse(&cvgate_dump(0, &c), None).unwrap(), Incoming::CvGate(c.clone()));
+    }
+
+    #[test]
+    fn polyphony_roundtrip() {
+        let m = polyphony_dump(0, 3, 1);
+        assert_eq!(m.len(), 8);
+        assert_eq!(parse(&m, None).unwrap(), Incoming::Polyphony { count_minus_one: 3, id_minus_one: 1 });
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 pub mod gui;
 pub mod library;
+pub mod setup;
 pub mod midi_io;
 pub mod params;
 pub mod spec;
@@ -18,6 +19,16 @@ use nih_plug::prelude::*;
 use params::PulseParams;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
+
+/// Something the hardware told us that the GUI must handle.
+#[derive(Clone, Debug)]
+pub enum HwMsg {
+    /// Program dump: (program number, is_bulk, data).
+    Program(u8, bool, sysex::ProgramData),
+    Global(sysex::GlobalParams),
+    CvGate(sysex::CvGateParams),
+    Polyphony { count_minus_one: u8, id_minus_one: u8 },
+}
 
 pub struct PulseEditor {
     params: Arc<PulseParams>,
@@ -33,8 +44,8 @@ pub struct PulseEditor {
     pub hw_values: Arc<[AtomicI32; spec::NUM_PARAMS]>,
     pub hw_dirty: Arc<AtomicBool>,
     /// Program dumps received from the hardware, for the librarian (GUI drains).
-    dump_tx: crossbeam_channel::Sender<(u8, bool, sysex::ProgramData)>,
-    dump_rx: crossbeam_channel::Receiver<(u8, bool, sysex::ProgramData)>,
+    dump_tx: crossbeam_channel::Sender<HwMsg>,
+    dump_rx: crossbeam_channel::Receiver<HwMsg>,
     /// Incremented on every MIDI message in or out; drives the MIDI LED.
     pub midi_activity: Arc<AtomicU32>,
 }
@@ -166,12 +177,17 @@ impl Plugin for PulseEditor {
                             for (i, &raw) in data.iter().enumerate() {
                                 self.apply_incoming(i, raw);
                             }
-                            let _ = self.dump_tx.try_send((program, false, data));
+                            let _ = self.dump_tx.try_send(HwMsg::Program(program, false, data));
                         }
                         Ok(sysex::Incoming::ProgramBulk { program, data }) => {
-                            let _ = self.dump_tx.try_send((program, true, data));
+                            let _ = self.dump_tx.try_send(HwMsg::Program(program, true, data));
                         }
-                        _ => {}
+                        Ok(sysex::Incoming::Global(g)) => { let _ = self.dump_tx.try_send(HwMsg::Global(g)); }
+                        Ok(sysex::Incoming::CvGate(c)) => { let _ = self.dump_tx.try_send(HwMsg::CvGate(c)); }
+                        Ok(sysex::Incoming::Polyphony { count_minus_one, id_minus_one }) => {
+                            let _ = self.dump_tx.try_send(HwMsg::Polyphony { count_minus_one, id_minus_one });
+                        }
+                        Err(_) => {}
                     }
                 }
                 _ => {}
