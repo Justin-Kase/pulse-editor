@@ -520,7 +520,7 @@ fn toggle_compare(params: &PulseParams, setter: &ParamSetter, state: &mut GuiSta
     if let Some(backup) = state.compare_backup.take() {
         apply_program(params, setter, state, &backup, false);
         state.display = "Edit".into();
-    } else if let Some(reference) = state.reference.clone() {
+    } else if let Some(reference) = state.reference {
         state.compare_backup = Some(params.snapshot());
         apply_program(params, setter, state, &reference, false);
         state.display = "CmP".into();
@@ -547,7 +547,7 @@ fn librarian(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamS
         .fixed_pos(Pos2::new(20.0, 14.0))
         .fixed_size(Vec2::new(1400.0, 520.0))
         .resizable(false)
-        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5, ORANGE)))
+        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5_f32, ORANGE)))
         .show(ui.ctx(), |ui| {
             ui.visuals_mut().override_text_color = Some(SILK);
             ui.horizontal(|ui| {
@@ -636,7 +636,7 @@ fn slot_cell(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mu
     let existing = params.library.read().slot(i).cloned();
     egui::Frame::new()
         .fill(VALUE_BG)
-        .stroke(Stroke::new(1.0, if existing.is_some() { SILK_DIM } else { Color32::from_white_alpha(14) }))
+        .stroke(Stroke::new(1.0_f32, if existing.is_some() { SILK_DIM } else { Color32::from_white_alpha(14) }))
         .inner_margin(4.0)
         .corner_radius(3.0)
         .show(ui, |ui| {
@@ -679,8 +679,8 @@ fn panel_background(ui: &mut Ui) {
     // rack-ear screws
     for &(x, y) in &[(20.0, 20.0), (20.0, 518.0), (WIDTH as f32 - 20.0, 20.0), (WIDTH as f32 - 20.0, 518.0)] {
         p.circle_filled(Pos2::new(x, y), 5.0, Color32::from_rgb(0x8a, 0x8c, 0x90));
-        p.circle_stroke(Pos2::new(x, y), 5.0, Stroke::new(1.0, Color32::from_rgb(0x60, 0x62, 0x66)));
-        p.line_segment([Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)], Stroke::new(1.0, Color32::from_rgb(0x50, 0x52, 0x56)));
+        p.circle_stroke(Pos2::new(x, y), 5.0, Stroke::new(1.0_f32, Color32::from_rgb(0x60, 0x62, 0x66)));
+        p.line_segment([Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)], Stroke::new(1.0_f32, Color32::from_rgb(0x50, 0x52, 0x56)));
     }
     let inner = PANEL_RECT.shrink2(Vec2::new(24.0, 0.0));
     p.rect_filled(inner, CornerRadius::same(3), PANEL);
@@ -693,7 +693,7 @@ fn panel_background(ui: &mut Ui) {
         let y = inner.min.y + (seed % 10_000) as f32 / 10_000.0 * inner.height();
         p.circle_filled(Pos2::new(x, y), 0.7, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 14));
     }
-    p.rect_stroke(inner, CornerRadius::same(3), Stroke::new(1.0, PANEL_DARK), StrokeKind::Inside);
+    p.rect_stroke(inner, CornerRadius::same(3), Stroke::new(1.0_f32, PANEL_DARK), StrokeKind::Inside);
 }
 
 fn ellipse_points(r: Rect, n: usize) -> Vec<Pos2> {
@@ -709,8 +709,8 @@ fn ellipse_points(r: Rect, n: usize) -> Vec<Pos2> {
 
 fn oval_section(ui: &mut Ui, params: &PulseParams, state: &GuiState) {
     let p = ui.painter();
-    p.add(Shape::closed_line(ellipse_points(OVAL_RECT, 160), Stroke::new(2.5, ORANGE)));
-    p.add(Shape::closed_line(ellipse_points(OVAL_RECT.shrink(4.0), 160), Stroke::new(1.0, ORANGE_DIM)));
+    p.add(Shape::closed_line(ellipse_points(OVAL_RECT, 160), Stroke::new(2.5_f32, ORANGE)));
+    p.add(Shape::closed_line(ellipse_points(OVAL_RECT.shrink(4.0), 160), Stroke::new(1.0_f32, ORANGE_DIM)));
 
     // headings
     p.text(Pos2::new(110.0, 48.0), Align2::LEFT_CENTER, "MOD SOURCES", FontId::proportional(11.5), ORANGE);
@@ -783,7 +783,7 @@ fn seven_segment(p: &egui::Painter, r: Rect, text: &str) {
             let b2 = Pos2::new(b.x + sh * (1.0 - (b.y - y0) / dh), b.y);
             p.line_segment([a2, b2], Stroke::new(thick, if lit { on } else { off }));
             if lit {
-                p.line_segment([a2, b2], Stroke::new(thick + 3.0, Color32::from_rgba_unmultiplied(0xff, 0x30, 0x20, 40)));
+                p.line_segment([a2, b2], Stroke::new(thick + 3.0_f32, Color32::from_rgba_unmultiplied(0xff, 0x30, 0x20, 40)));
             }
         }
         let dp = Pos2::new(x0 + seg_w + 5.0, y0 + dh);
@@ -808,7 +808,7 @@ fn round_key(ui: &mut Ui, center: Pos2, r: f32, color: Color32, glyph: &str) -> 
     p.circle_filled(center + Vec2::new(0.0, 1.5), r + 1.0, PANEL_DARK);
     let c = if resp.is_pointer_button_down_on() { color.gamma_multiply(0.7) } else if resp.hovered() { color.gamma_multiply(1.15) } else { color };
     p.circle_filled(center, r, c);
-    p.circle_stroke(center, r, Stroke::new(1.0, Color32::from_black_alpha(120)));
+    p.circle_stroke(center, r, Stroke::new(1.0_f32, Color32::from_black_alpha(120)));
     p.circle_filled(center - Vec2::new(0.0, r * 0.35), r * 0.45, Color32::from_white_alpha(18));
     if !glyph.is_empty() {
         p.text(center, Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), Color32::from_rgb(0x1a, 0x1a, 0x1a));
@@ -861,7 +861,7 @@ fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) ->
     p.text(Pos2::new(612.0, 340.0), Align2::CENTER_CENTER, "MIDI", FontId::proportional(9.0), SILK_DIM);
     // Compare indicator: ▲ key glows while the reference program is in the edit buffer
     if state.compare_backup.is_some() {
-        p.circle_stroke(Pos2::new(362.0, y), 17.0, Stroke::new(2.0, ORANGE));
+        p.circle_stroke(Pos2::new(362.0, y), 17.0, Stroke::new(2.0_f32, ORANGE));
     }
     compare_requested
 }
@@ -880,10 +880,10 @@ fn logos(ui: &mut Ui) {
     }
     // waldorf emblem + wordmark
     let c = Pos2::new(392.0, 500.0);
-    p.circle_stroke(c, 9.0, Stroke::new(2.0, SILK));
+    p.circle_stroke(c, 9.0, Stroke::new(2.0_f32, SILK));
     p.add(Shape::line(
         (0..=12).map(|i| { let t = i as f32 / 12.0; Pos2::new(c.x - 7.0 + 14.0 * t, c.y + (t * std::f32::consts::TAU).sin() * 4.0) }).collect(),
-        Stroke::new(1.6, SILK),
+        Stroke::new(1.6_f32, SILK),
     ));
     p.text(c + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "waldorf", FontId::proportional(22.0), SILK);
 }
@@ -917,7 +917,7 @@ fn matrix(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut G
         let body = Rect::from_center_size(lock_c + Vec2::new(0.0, 2.5), Vec2::new(10.0, 8.0));
         p.rect_filled(body, 1.5, if locked { ORANGE } else { Color32::from_gray(110) });
         let sh = if locked { Vec2::new(0.0, -4.5) } else { Vec2::new(3.0, -5.5) };
-        p.circle_stroke(lock_c + sh, 3.5, Stroke::new(1.6, if locked { ORANGE } else { Color32::from_gray(110) }));
+        p.circle_stroke(lock_c + sh, 3.5, Stroke::new(1.6_f32, if locked { ORANGE } else { Color32::from_gray(110) }));
         p.rect_filled(Rect::from_min_max(lock_c + sh + Vec2::new(-5.0, 0.0), lock_c + sh + Vec2::new(5.0, 3.0)), 0.0, PANEL_DARK);
         let p = ui.painter();
         if row.orange {
@@ -925,14 +925,14 @@ fn matrix(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut G
             p.text(nb.center(), Align2::CENTER_CENTER, row.name, FontId::proportional(11.0), PANEL_DARK);
         } else {
             p.rect_filled(nb, CornerRadius::same(2), if lit { SILK } else { Color32::TRANSPARENT });
-            p.rect_stroke(nb, CornerRadius::same(2), Stroke::new(1.0, SILK), StrokeKind::Inside);
+            p.rect_stroke(nb, CornerRadius::same(2), Stroke::new(1.0_f32, SILK), StrokeKind::Inside);
             p.text(nb.center(), Align2::CENTER_CENTER, row.name, FontId::proportional(11.0), if lit { PANEL_DARK } else { SILK });
         }
         // cells
         for (ci, cell) in row.cells.iter().enumerate() {
             let r = cell_rect(ri, ci);
             let p = ui.painter();
-            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, SILK_DIM.gamma_multiply(0.8)), StrokeKind::Inside);
+            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, SILK_DIM.gamma_multiply(0.8)), StrokeKind::Inside);
             if cell.main.0 == Slot::None && cell.shift.0 == Slot::None {
                 continue;
             }
@@ -973,7 +973,7 @@ fn value_box(ui: &mut Ui, r: Rect, slot: Slot, color: Color32, params: &PulsePar
     let p = ui.painter();
     p.rect_filled(r, CornerRadius::same(2), VALUE_BG);
     let hovered = resp.hovered() || resp.dragged();
-    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, if hovered { color } else { Color32::from_white_alpha(14) }), StrokeKind::Inside);
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0_f32, if hovered { color } else { Color32::from_white_alpha(14) }), StrokeKind::Inside);
 
     if resp.clicked() || resp.drag_started() {
         state.row = ri;
@@ -1067,7 +1067,7 @@ fn popup_menu(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &m
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style())
                 .fill(PANEL_DARK)
-                .stroke(Stroke::new(1.0, ORANGE))
+                .stroke(Stroke::new(1.0_f32, ORANGE))
                 .show(ui, |ui| {
                     ui.set_min_width(anchor.width().max(110.0));
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -1114,7 +1114,7 @@ fn knob(ui: &mut Ui, center: Pos2, r: f32, bound: Option<(&IntParam, Option<&'st
     for i in 0..=10 {
         let a = 0.75 * std::f32::consts::PI + 1.5 * std::f32::consts::PI * i as f32 / 10.0;
         let dir = Vec2::new(a.cos(), a.sin());
-        p.line_segment([center + dir * (r + 6.0), center + dir * (r + 10.0)], Stroke::new(1.0, SILK_DIM));
+        p.line_segment([center + dir * (r + 6.0), center + dir * (r + 10.0)], Stroke::new(1.0_f32, SILK_DIM));
     }
 
     let Some((param, sp)) = bound else {
@@ -1125,9 +1125,9 @@ fn knob(ui: &mut Ui, center: Pos2, r: f32, bound: Option<(&IntParam, Option<&'st
     let norm = (param.value() - lo) as f32 / (hi - lo).max(1) as f32;
     let a = 0.75 * std::f32::consts::PI + 1.5 * std::f32::consts::PI * norm;
     let dir = Vec2::new(a.cos(), a.sin());
-    p.line_segment([center + dir * (r * 0.35), center + dir * (r * 0.92)], Stroke::new(3.0, Color32::from_rgb(0x1a, 0x1b, 0x20)));
+    p.line_segment([center + dir * (r * 0.35), center + dir * (r * 0.92)], Stroke::new(3.0_f32, Color32::from_rgb(0x1a, 0x1b, 0x20)));
     if resp.hovered() || resp.dragged() {
-        p.circle_stroke(center, r + 3.0, Stroke::new(1.5, if shifted { ORANGE } else { SILK }));
+        p.circle_stroke(center, r + 3.0, Stroke::new(1.5_f32, if shifted { ORANGE } else { SILK }));
     }
     // label + value under the pot
     p.text(center + Vec2::new(0.0, r + 20.0), Align2::CENTER_CENTER, label, FontId::proportional(10.0), if shifted { ORANGE } else { SILK_DIM });
@@ -1291,7 +1291,7 @@ fn setup_window(ui: &mut Ui, params: &PulseParams, shared: &Shared, state: &mut 
         .collapsible(false)
         .resizable(false)
         .fixed_pos(Pos2::new(40.0, 20.0))
-        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5, ORANGE)))
+        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5_f32, ORANGE)))
         .show(ui.ctx(), |ui| {
             ui.visuals_mut().override_text_color = Some(SILK);
             ui.spacing_mut().slider_width = 180.0;

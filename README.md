@@ -89,6 +89,9 @@ one MIDI track (and to avoid the Windows exclusive-port problem).
 
 ## Build
 
+[![build](https://github.com/Justin-Kase/pulse-editor/actions/workflows/build.yml/badge.svg)](https://github.com/Justin-Kase/pulse-editor/actions/workflows/build.yml) — prebuilt CLAP/VST3 bundles for macOS (universal), Windows and Linux are attached to each [release](https://github.com/Justin-Kase/pulse-editor/releases).
+
+
 ```sh
 rustup default stable
 cargo test                                   # sysex + param-table tests
@@ -132,6 +135,25 @@ The panel works like the hardware:
    plugin, or you'll create a CC loop.
 4. On Windows the plugin can't share a port with the DAW: disable the Pulse ports
    in the DAW's MIDI settings if the plugin opens them directly.
+
+## Verify on hardware (open items)
+
+Everything below is implemented from the manual but has not yet been exercised against a real Pulse.
+If you own one, run through this list and open an issue with what you see:
+
+1. **CV/Gate dump function code** — the manual prints `$08` for both Global Dump and CV/Gate Dump; the
+   plugin sends `$09` for CV/Gate requests and distinguishes incoming dumps by length. Confirm which code the
+   Pulse+ actually answers to (`src/sysex.rs`).
+2. **Controller (edit-buffer) dump request** — OS 2.0 feature; confirm the unit replies to `$0B $00` and
+   that the 68 bytes land in the panel in the right order (watch the ENV1/ENV2 rows and the MOD 1–4 slots).
+3. **Total recall timing** — on plugin activate a Program Dump is sent to the edit buffer; check the Pulse
+   accepts it while the DAW is also sending CCs (if not, raise the 120 ms pacing in `midi_io.rs`).
+4. **Bank request/send pacing** — 40 slots at 120 ms; if slots are skipped on receive, slow it down.
+5. **Enum index order** for LFO1 shape, ARP clock (`r1–r16` rhythm patterns) and MOD source/destination
+   lists — taken from Appendix B's table order; make sure the panel names match what the display shows.
+6. **Polyphony / stack dump** on a multi-unit stack — only encoding is tested.
+7. **Pulse (non-Plus)** — Pulse+-only rows (External level, CV2 Source/Amount, CV/Gate setup) should be
+   ignored by a plain Pulse; confirm it doesn't choke on them.
 
 ## Requirements
 
