@@ -38,10 +38,10 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 | 3 | Librarian: request bank (P.1–P.40) / single slot, send bank / slot (Program Bulk Dump, paced 120 ms), Load/Save slot ↔ editor, bank persisted with the project (`src/library.rs`) | ✅ (hardware-untested) |
 | 3 | Patch files: `.syx` import (bulk or edit-buffer dumps) / export bank + edit buffer, library folder browser, patch names stored in the plugin (the Pulse has no names) | ✅ |
 | 4 | GUI (egui): replica of the Pulse+ front panel — MOD SOURCES / DESTINATIONS tables, 7‑segment display, Shift / Mode / scroll keys, parameter matrix with row LEDs and white/orange (Shift) legends, six pots bound to the lit row | ✅ |
-| 4 | Init patch ✅ · compare, randomizer, section locks | 🟡 |
+| 4 | Init patch, Compare (A/B with the last loaded/received/init patch; Shift + ▲ like the hardware), Random (unlocked sections only), per-row section locks (padlock beside each row name) | ✅ |
 | 5 | Pulse+ only: External Signal Level (MIX row), CV2 Source/Amount (GLB row), CV/Gate interface parameters (Setup window, dump request/send) | ✅ (hardware-untested) |
 | 5 | Global dump (startup program, master tune, Control X, MIDI channel mode, Device ID) and Polyphony/stack dump (stack size, unit position) in the Setup window; "Request everything" = All Dump; setup persisted with the project (`src/setup.rs`) | ✅ (hardware-untested) |
-| 6 | Pulse 2 patch import (format differs — convert what maps, flag what doesn't) | ⬜ |
+| 6 | Pulse 2 import: **not possible** — Waldorf never published the Pulse 2 sound-dump format (manual rev 1.0 prints none). The librarian recognises Pulse 2 / other Waldorf model IDs in a `.syx` and says so instead of importing garbage. | ⛔ |
 
 ## What the hardware exposes (and so what the plugin covers)
 
@@ -119,6 +119,8 @@ The panel works like the hardware:
 - The display shows the last edited value, the MIDI LED shows real in/out traffic.
 - Bottom strip: patch name, **To Pulse / From Pulse** ports, **Host MIDI out**, **Send patch** (program dump → edit buffer), **Request patch** (controller dump), **Library**, **Init**.
 - **Setup**: Global (startup program, master tune, Control X, MIDI channel/omni/arp-out, Device ID), CV/Gate (Pulse+) and Polyphony stack parameters, each with Request / Send; "Request everything" pulls globals + all 40 programs.
+- **Init / Random / Compare / Set ref**: Init and Random skip locked rows; Compare swaps the edit buffer with the reference (last loaded, received or Init patch — or whatever you pinned with Set ref) and back; the ▲ key glows orange while comparing.
+- Click the **padlock** right of a row name to lock that section.
 - **Library**: 40 user slots with Load / Save / Get / Send / ✕, Request/Send bank (paced 120 ms), `.syx` import from the library folder, export bank or edit buffer.
 
 ## Hardware setup

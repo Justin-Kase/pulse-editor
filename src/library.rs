@@ -104,6 +104,15 @@ impl Library {
         n
     }
 
+    /// Counts Waldorf messages in a file that are *not* Pulse/Pulse+ (model ID `$0B`),
+    /// e.g. Pulse 2 (`$16`). Their sound format is not published, so they cannot be converted.
+    pub fn foreign_waldorf_messages(bytes: &[u8]) -> usize {
+        bytes
+            .split(|&b| b == 0xF7)
+            .filter(|m| m.len() >= 3 && m[0] == 0xF0 && m[1] == 0x3E && m[2] != 0x0B)
+            .count()
+    }
+
     pub fn syx_files(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(&self.folder)
             .map(|rd| {

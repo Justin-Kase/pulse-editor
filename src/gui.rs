@@ -88,6 +88,13 @@ struct GuiState {
     capture_slot: Option<usize>,
     files: Vec<std::path::PathBuf>,
     files_scanned: f64,
+    /// Section locks, one per matrix row: locked rows are untouched by Load / Init / Random.
+    locks: [bool; ROWS.len()],
+    /// Reference program for Compare (last loaded / received / initialised patch).
+    reference: Option<sysex::ProgramData>,
+    /// While comparing: the edited program to restore when Compare is released.
+    compare_backup: Option<sysex::ProgramData>,
+    rng: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +125,10 @@ impl Default for GuiState {
             capture_slot: None,
             files: vec![],
             files_scanned: -100.0,
+            locks: [false; ROWS.len()],
+            reference: None,
+            compare_backup: None,
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
 }
@@ -333,7 +344,7 @@ const MATRIX_Y: f32 = 22.0;
 const COL_W: f32 = 118.0;
 const ROW_H: f32 = 34.0;
 const LED_X: f32 = 632.0;
-const NAME_W: f32 = 54.0;
+const NAME_W: f32 = 46.0;
 const POT_Y: f32 = 462.0;
 const POT_R: f32 = 30.0;
 
@@ -352,7 +363,9 @@ fn draw(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter
     let now = ui.input(|i| i.time);
     panel_background(ui);
     oval_section(ui, params, state);
-    keys_section(ui, shared, state, now);
+    if keys_section(ui, shared, state, now) {
+        toggle_compare(params, setter, state, now);
+    }
     logos(ui);
     matrix(ui, params, setter, state, now);
     pots(ui, params, setter, state, now);
@@ -378,6 +391,9 @@ fn intake_dumps(params: &PulseParams, shared: &Shared, state: &mut GuiState) {
                     state.status = format!("received edit buffer → P.{:02}", slot + 1);
                 } else {
                     state.status = "received edit buffer".into();
+                }
+                if !bulk {
+                    state.reference = Some(data);
                 }
             }
             HwMsg::Global(g) => {
@@ -429,12 +445,90 @@ fn run_jobs(params: &PulseParams, shared: &Shared, state: &mut GuiState, now: f6
     }
 }
 
-fn load_slot_into_editor(params: &PulseParams, setter: &ParamSetter, slot: &LibSlot) {
+fn load_slot_into_editor(params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, slot: &LibSlot) {
     let data = slot.program();
-    for (i, &raw) in data.iter().enumerate() {
-        set(params.program_param(i), setter, raw as i32);
-    }
+    apply_program(params, setter, state, &data, true);
     *params.patch_name.write() = slot.name.clone();
+    state.reference = Some(data);
+}
+
+/// Write a program into the editor params; with `respect_locks`, locked rows keep their values.
+fn apply_program(params: &PulseParams, setter: &ParamSetter, state: &GuiState, data: &sysex::ProgramData, respect_locks: bool) {
+    let locked = if respect_locks { locked_params(state) } else { [false; spec::NUM_PARAMS] };
+    for (i, &raw) in data.iter().enumerate() {
+        if !locked[i] {
+            set(params.program_param(i), setter, raw as i32);
+        }
+    }
+}
+
+/// Which program parameters belong to a locked row.
+fn locked_params(state: &GuiState) -> [bool; spec::NUM_PARAMS] {
+    let mut out = [false; spec::NUM_PARAMS];
+    for (ri, row) in ROWS.iter().enumerate() {
+        if !state.locks[ri] {
+            continue;
+        }
+        for cell in &row.cells {
+            for (slot, _) in [cell.main, cell.shift] {
+                match slot {
+                    Slot::P(id) => out[spec_index(id)] = true,
+                    Slot::ModSrc | Slot::ModAmt | Slot::ModDst | Slot::ModSel => {
+                        for (i, sp) in spec::PARAMS.iter().enumerate() {
+                            if sp.id.starts_with("mod") && sp.id.as_bytes()[3].is_ascii_digit() {
+                                out[i] = true;
+                            }
+                        }
+                    }
+                    Slot::Chan | Slot::DevId | Slot::None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn next_rand(state: &mut GuiState) -> u64 {
+    // xorshift64*
+    let mut x = state.rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state.rng = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Randomise every unlocked program parameter within its legal range.
+fn randomize(params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    state.rng ^= (now * 1e6) as u64 | 1;
+    let locked = locked_params(state);
+    for i in 0..spec::NUM_PARAMS {
+        if locked[i] {
+            continue;
+        }
+        let (lo, hi) = spec::PARAMS[i].raw_range();
+        let span = (hi - lo) as u64 + 1;
+        let v = lo as u64 + next_rand(state) % span;
+        set(params.program_param(i), setter, v as i32);
+    }
+    state.display = "rnd".into();
+    state.display_at = now;
+}
+
+/// Toggle Compare: swap the edit buffer with the reference program (hardware: Shift + ▲).
+fn toggle_compare(params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    if let Some(backup) = state.compare_backup.take() {
+        apply_program(params, setter, state, &backup, false);
+        state.display = "Edit".into();
+    } else if let Some(reference) = state.reference.clone() {
+        state.compare_backup = Some(params.snapshot());
+        apply_program(params, setter, state, &reference, false);
+        state.display = "CmP".into();
+    } else {
+        state.status = "nothing to compare with (load or receive a patch first)".into();
+        return;
+    }
+    state.display_at = now;
 }
 
 fn librarian(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState, now: f64) {
@@ -514,7 +608,12 @@ fn librarian(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamS
                                 Ok(bytes) => {
                                     let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                                     let n = params.library.write().import_syx(&bytes, &stem);
-                                    state.status = format!("imported {n} program(s) from {label}");
+                                    let foreign = crate::library::Library::foreign_waldorf_messages(&bytes);
+                                    state.status = if n == 0 && foreign > 0 {
+                                        format!("{label}: {foreign} Waldorf message(s) from another model (Pulse 2?) — not a Pulse/Pulse+ dump, cannot convert")
+                                    } else {
+                                        format!("imported {n} program(s) from {label}")
+                                    };
                                 }
                                 Err(e) => state.status = format!("{label}: {e}"),
                             }
@@ -554,7 +653,7 @@ fn slot_cell(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mu
                 }
                 if ui.add_enabled(existing.is_some(), egui::Button::new("Load").small()).on_hover_text("Slot → editor (and edit buffer)").clicked() {
                     if let Some(s) = &existing {
-                        load_slot_into_editor(params, setter, s);
+                        load_slot_into_editor(params, setter, state, s);
                         state.status = format!("loaded P.{:02}", i + 1);
                     }
                 }
@@ -725,7 +824,8 @@ fn legend(ui: &Ui, pos: Pos2, main: &str, shift: &str) {
     }
 }
 
-fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) {
+fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) -> bool {
+    let mut compare_requested = false;
     let act = shared.midi_activity.load(Ordering::Relaxed);
     if act != state.last_activity {
         state.last_activity = act;
@@ -739,7 +839,13 @@ fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) {
     legend(ui, Pos2::new(362.0, y + 27.0), "", "Compare");
     // On the editor, ▼/▲ step the lit matrix row (hardware: program select).
     if down.clicked() { state.row = (state.row + 1) % ROWS.len(); }
-    if up.clicked() { state.row = (state.row + ROWS.len() - 1) % ROWS.len(); }
+    if up.clicked() {
+        if state.shift {
+            compare_requested = true;
+        } else {
+            state.row = (state.row + ROWS.len() - 1) % ROWS.len();
+        }
+    }
 
     // Shift and Mode keys, MIDI LED
     let shift = round_key(ui, Pos2::new(470.0, y), 15.0, if state.shift { ORANGE } else { KEY_GREY }, "");
@@ -753,6 +859,11 @@ fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) {
     let midi_on = now - state.activity_at < 0.08;
     p.circle_filled(Pos2::new(612.0, 326.0), 3.5, if midi_on { LED_RED } else { LED_OFF });
     p.text(Pos2::new(612.0, 340.0), Align2::CENTER_CENTER, "MIDI", FontId::proportional(9.0), SILK_DIM);
+    // Compare indicator: ▲ key glows while the reference program is in the edit buffer
+    if state.compare_backup.is_some() {
+        p.circle_stroke(Pos2::new(362.0, y), 17.0, Stroke::new(2.0, ORANGE));
+    }
+    compare_requested
 }
 
 fn logos(ui: &mut Ui) {
@@ -796,6 +907,18 @@ fn matrix(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut G
         let nb = Rect::from_min_size(Pos2::new(MATRIX_X + 6.0 * COL_W + 6.0, y + 4.0), Vec2::new(NAME_W, ROW_H - 8.0));
         let name_resp = ui.allocate_rect(nb, Sense::click());
         if name_resp.clicked() { state.row = ri; }
+        // section lock, right of the row name
+        let lock_c = Pos2::new(nb.right() + 14.0, nb.center().y);
+        let lock_resp = ui.allocate_rect(Rect::from_center_size(lock_c, Vec2::splat(18.0)), Sense::click())
+            .on_hover_text("Lock this section: Load / Init / Random leave it untouched");
+        if lock_resp.clicked() { state.locks[ri] = !state.locks[ri]; }
+        let locked = state.locks[ri];
+        let p = ui.painter();
+        let body = Rect::from_center_size(lock_c + Vec2::new(0.0, 2.5), Vec2::new(10.0, 8.0));
+        p.rect_filled(body, 1.5, if locked { ORANGE } else { Color32::from_gray(110) });
+        let sh = if locked { Vec2::new(0.0, -4.5) } else { Vec2::new(3.0, -5.5) };
+        p.circle_stroke(lock_c + sh, 3.5, Stroke::new(1.6, if locked { ORANGE } else { Color32::from_gray(110) }));
+        p.rect_filled(Rect::from_min_max(lock_c + sh + Vec2::new(-5.0, 0.0), lock_c + sh + Vec2::new(5.0, 3.0)), 0.0, PANEL_DARK);
         let p = ui.painter();
         if row.orange {
             p.rect_filled(nb, CornerRadius::same(2), ORANGE);
@@ -1091,11 +1214,25 @@ fn utility_strip(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &Pa
     if ui.selectable_label(state.setup_open, "Setup").on_hover_text("Global / CV-Gate / Polyphony parameters").clicked() {
         state.setup_open = !state.setup_open;
     }
-    if ui.button("Init").clicked() {
-        for i in 0..spec::NUM_PARAMS {
-            set(params.program_param(i), setter, spec::PARAMS[i].default_raw() as i32);
+    if ui.button("Init").on_hover_text("Default values (locked sections are kept)").clicked() {
+        let mut data = [0u8; spec::NUM_PARAMS];
+        for (i, d) in data.iter_mut().enumerate() {
+            *d = spec::PARAMS[i].default_raw();
         }
+        apply_program(params, setter, state, &data, true);
+        state.reference = Some(params.snapshot());
         state.display = "Init".into();
+        state.display_at = now;
+    }
+    if ui.button("Random").on_hover_text("Randomise every parameter of the unlocked sections").clicked() {
+        randomize(params, setter, state, now);
+    }
+    if ui.selectable_label(state.compare_backup.is_some(), "Compare").on_hover_text("A/B with the last loaded / received / init patch (also Shift + ▲)").clicked() {
+        toggle_compare(params, setter, state, now);
+    }
+    if ui.button("Set ref").on_hover_text("Use the current edit as the Compare reference").clicked() {
+        state.reference = Some(params.snapshot());
+        state.status = "compare reference set".into();
     }
     ui.add_space(10.0);
     ui.colored_label(SILK_DIM, &state.status);
