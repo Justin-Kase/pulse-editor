@@ -147,7 +147,7 @@ If you own one, run through this list and open an issue with what you see:
 2. **Controller (edit-buffer) dump request** — OS 2.0 feature; confirm the unit replies to `$0B $00` and
    that the 68 bytes land in the panel in the right order (watch the ENV1/ENV2 rows and the MOD 1–4 slots).
 3. **Total recall timing** — on plugin activate a Program Dump is sent to the edit buffer; check the Pulse
-   accepts it while the DAW is also sending CCs (if not, raise the 120 ms pacing in `midi_io.rs`).
+   accepts it while the DAW is also sending CCs (if not, raise the 120 ms pacing in `gui.rs` (`pump_queue`)).
 4. **Bank request/send pacing** — 40 slots at 120 ms; if slots are skipped on receive, slow it down.
 5. **Enum index order** for LFO1 shape, ARP clock (`r1–r16` rhythm patterns) and MOD source/destination
    lists — taken from Appendix B's table order; make sure the panel names match what the display shows.
