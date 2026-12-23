@@ -1,7 +1,12 @@
-//! egui editor laid out after the Pulse front panel / AURA editor: a dark
-//! panel of labelled sections (OSC 1–3, MIX, LFO, ENV 1/2, MOD, VCF, VCA, ARP)
-//! with knobs for continuous values and drop-downs for switches, plus a header
-//! with patch name, MIDI port selection and send/request buttons.
+//! Skeuomorphic editor modelled on the Waldorf Pulse / Pulse+ front panel.
+//!
+//! Left: the orange "oval" with the MOD SOURCES and DESTINATIONS tables around
+//! the red LED display, the ▼/▲ scroll keys (Compare / Store), the Mode key
+//! (Dump) and the Shift key.  Right: the parameter matrix — one row per
+//! parameter level, six columns, each cell carrying a main (white) and shift
+//! (orange) parameter — with the six rotary pots underneath.  Every cell is
+//! directly editable (drag / scroll / double-click; enums open a menu); the pots
+//! edit the row whose LED is lit, exactly as on the hardware.
 //!
 //! The GUI is also where hardware → plugin sync completes: values the audio
 //! thread received from the Pulse (`hw_values`) are written into the host
@@ -10,25 +15,36 @@
 
 use crate::midi_io::{self, MidiIo};
 use crate::params::PulseParams;
-use crate::spec::{self, Kind, ParamSpec};
+use crate::spec::{self, Kind, ParamSpec, MOD_DESTS, MOD_SOURCES};
 use crate::sysex;
 use nih_plug::prelude::*;
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use nih_plug_egui::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+};
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
-pub const WIDTH: u32 = 1180;
-pub const HEIGHT: u32 = 800;
+pub const WIDTH: u32 = 1480;
+pub const HEIGHT: u32 = 600;
 
-const PANEL: Color32 = Color32::from_rgb(0x1e, 0x1f, 0x22);
-const SECTION: Color32 = Color32::from_rgb(0x27, 0x28, 0x2c);
-const SECTION_EDGE: Color32 = Color32::from_rgb(0x3a, 0x3b, 0x40);
-const KNOB: Color32 = Color32::from_rgb(0x44, 0x46, 0x4c);
-const KNOB_RING: Color32 = Color32::from_rgb(0x5a, 0x5c, 0x63);
-const ACCENT: Color32 = Color32::from_rgb(0xf0, 0x8a, 0x24); // Waldorf orange
-const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xea);
-const TEXT_DIM: Color32 = Color32::from_rgb(0x9a, 0x9b, 0xa2);
+// Panel palette (sampled from the hardware: dark blue-grey Nextel paint,
+// white silkscreen, orange shift legends, red Pulse+ LEDs).
+const BEZEL: Color32 = Color32::from_rgb(0xb9, 0xbb, 0xbf);
+const PANEL: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x37);
+const PANEL_DARK: Color32 = Color32::from_rgb(0x1f, 0x22, 0x29);
+const SILK: Color32 = Color32::from_rgb(0xe6, 0xe7, 0xea);
+const SILK_DIM: Color32 = Color32::from_rgb(0xa8, 0xab, 0xb3);
+const ORANGE: Color32 = Color32::from_rgb(0xf0, 0x8c, 0x1e);
+const ORANGE_DIM: Color32 = Color32::from_rgb(0xb8, 0x68, 0x14);
+const LED_RED: Color32 = Color32::from_rgb(0xff, 0x2a, 0x1e);
+const LED_OFF: Color32 = Color32::from_rgb(0x4a, 0x1a, 0x18);
+const DISPLAY_BG: Color32 = Color32::from_rgb(0x12, 0x08, 0x08);
+const KNOB_CAP: Color32 = Color32::from_rgb(0x9c, 0x9e, 0xa5);
+const KNOB_CAP_DARK: Color32 = Color32::from_rgb(0x6c, 0x6e, 0x75);
+const KEY_GREY: Color32 = Color32::from_rgb(0x7d, 0x80, 0x88);
+const KEY_BLUE: Color32 = Color32::from_rgb(0x2f, 0x9f, 0xd8);
+const VALUE_BG: Color32 = Color32::from_rgb(0x1a, 0x1d, 0x24);
 
 /// Shared with the audio thread.
 pub struct Shared {
@@ -38,12 +54,39 @@ pub struct Shared {
     pub recall_pending: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
 struct GuiState {
     inputs: Vec<String>,
     outputs: Vec<String>,
     last_scan: f64,
     status: String,
+    /// Row whose LED is lit; the pots edit this row.
+    row: usize,
+    /// Shift key latched: pots edit the orange parameters.
+    shift: bool,
+    /// Selected modulation slot (MOD row "Select"), 0..4.
+    mod_slot: usize,
+    /// Text on the LED display and when it was last changed.
+    display: String,
+    display_at: f64,
+    /// Open enum menu: (unique id, anchor rect).
+    popup: Option<(Id, Rect)>,
+}
+
+impl Default for GuiState {
+    fn default() -> Self {
+        Self {
+            inputs: vec![],
+            outputs: vec![],
+            last_scan: -10.0,
+            status: String::new(),
+            row: 0,
+            shift: false,
+            mod_slot: 0,
+            display: "P.01".into(),
+            display_at: 0.0,
+            popup: None,
+        }
+    }
 }
 
 pub fn default_state() -> Arc<EguiState> {
@@ -58,8 +101,8 @@ pub fn create(params: Arc<PulseParams>, shared: Arc<Shared>) -> Option<Box<dyn E
         |_, _| {},
         move |ctx, setter, state| {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            sync_from_hardware(&params, &shared, setter);
-            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(PANEL)).show(ctx, |ui| {
+            sync_from_hardware(&params, &shared, setter, state, ctx.input(|i| i.time));
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BEZEL)).show(ctx, |ui| {
                 draw(ui, &params, &shared, setter, state);
             });
         },
@@ -67,7 +110,7 @@ pub fn create(params: Arc<PulseParams>, shared: Arc<Shared>) -> Option<Box<dyn E
 }
 
 /// Push values received from the Pulse into the host parameters.
-fn sync_from_hardware(params: &PulseParams, shared: &Shared, setter: &ParamSetter) {
+fn sync_from_hardware(params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState, now: f64) {
     if !shared.hw_dirty.swap(false, Ordering::Relaxed) {
         return;
     }
@@ -81,166 +124,722 @@ fn sync_from_hardware(params: &PulseParams, shared: &Shared, setter: &ParamSette
             setter.begin_set_parameter(p);
             setter.set_parameter(p, v);
             setter.end_set_parameter(p);
+            show_value(state, &spec::PARAMS[i], v, now);
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Layout
+// What a matrix cell controls
 // ---------------------------------------------------------------------------
 
-struct Section {
-    title: &'static str,
-    rect: Rect,
-    /// (param id, short label); laid out left→right, wrapping every `cols`.
-    items: &'static [(&'static str, &'static str)],
-    cols: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    /// A program parameter, by spec id.
+    P(&'static str),
+    /// Global: MIDI channel / device id (plugin params, not program data).
+    Chan,
+    DevId,
+    /// MOD row: slot select (GUI-local), and the selected slot's fields.
+    ModSel,
+    ModSrc,
+    ModAmt,
+    ModDst,
+    None,
 }
 
-const COL_W: f32 = 74.0;
-const ROW_H: f32 = 92.0;
-const GAP: f32 = 8.0;
-const VGAP: f32 = 10.0;
+struct Cell {
+    main: (Slot, &'static str),
+    shift: (Slot, &'static str),
+}
 
-fn sections() -> Vec<Section> {
-    let x0 = 14.0;
-    let w = |n: usize| n as f32 * COL_W + 16.0;
-    let h = |rows: usize| rows as f32 * ROW_H + 18.0;
-    let y1 = 92.0;
-    let y2 = y1 + h(1) + VGAP;
-    let y3 = y2 + h(1) + VGAP;
-    let y4 = y3 + h(1) + VGAP;
-    let y5 = y4 + h(1) + VGAP;
-    let r = |x: f32, y: f32, cols: usize, rows: usize| Rect::from_min_size(Pos2::new(x, y), Vec2::new(w(cols), h(rows)));
-    let mut v = Vec::new();
-    let mut row = |y: f32, specs: Vec<(&'static str, usize, usize, &'static [(&'static str, &'static str)])>| {
-        let mut x = x0;
-        for (title, cols, rows, items) in specs {
-            v.push(Section { title, rect: r(x, y, cols, rows), items, cols });
-            x += w(cols) + GAP;
-        }
+const fn c(ms: Slot, ml: &'static str, ss: Slot, sl: &'static str) -> Cell {
+    Cell { main: (ms, ml), shift: (ss, sl) }
+}
+const fn m(ms: Slot, ml: &'static str) -> Cell {
+    Cell { main: (ms, ml), shift: (Slot::None, "") }
+}
+const EMPTY: Cell = Cell { main: (Slot::None, ""), shift: (Slot::None, "") };
+
+struct Row {
+    name: &'static str,
+    orange: bool,
+    cells: [Cell; 6],
+}
+
+use Slot::P;
+/// The parameter matrix as printed on the panel (manual, Diagram 3), top to bottom.
+const ROWS: [Row; 11] = [
+    Row { name: "OSC1", orange: false, cells: [
+        c(P("osc1_semitone"), "Semitone", P("osc1_tune"), "Tune"),
+        c(P("osc1_shape"), "Shape", P("osc1_pw"), "PW"),
+        EMPTY,
+        m(P("pitchbend_scale"), "Pitchbend Scale"),
+        c(P("pitch_mod_amount"), "Pitch Mod", P("pitch_mod_source"), "Source"),
+        c(P("portamento_time"), "Portamento", P("portamento_mode"), "Mode"),
+    ]},
+    Row { name: "OSC2", orange: false, cells: [
+        c(P("osc2_semitone"), "Semitone", P("osc2_tune"), "Tune"),
+        c(P("osc2_shape"), "Shape", P("osc2_pw"), "PW"),
+        c(P("osc2_sync"), "Sync", P("osc2_keytrack"), "Keytrack"),
+        EMPTY, EMPTY, EMPTY,
+    ]},
+    Row { name: "OSC3", orange: false, cells: [
+        c(P("osc3_semitone"), "Semitone", P("osc3_tune"), "Tune"),
+        m(P("osc3_shape"), "Shape"),
+        EMPTY, EMPTY, EMPTY, EMPTY,
+    ]},
+    Row { name: "MIX", orange: false, cells: [
+        m(P("osc1_level"), "Osc 1"),
+        c(P("osc2_level"), "Osc 2", P("ext_level"), "External"),
+        c(P("osc3_level"), "Osc 3", P("noise_level"), "Noise"),
+        c(P("lfo1_speed"), "LFO1 Speed", P("lfo1_shape"), "Shape"),
+        c(P("lfo2_speed"), "LFO2 Speed", P("lfo2_delay"), "Delay"),
+        EMPTY,
+    ]},
+    Row { name: "ENV1", orange: false, cells: [
+        m(P("env1_attack"), "Attack"), m(P("env1_decay"), "Decay"), m(P("env1_sustain"), "Sustain"),
+        m(P("env1_release"), "Release"), m(P("env1_keytrack"), "Keytrack"), m(P("env1_trigger"), "Trigger"),
+    ]},
+    Row { name: "ENV2", orange: false, cells: [
+        m(P("env2_attack"), "Attack"), m(P("env2_decay"), "Decay"), m(P("env2_sustain"), "Sustain"),
+        m(P("env2_release"), "Release"), m(P("env2_keytrack"), "Keytrack"), m(P("env2_trigger"), "Trigger"),
+    ]},
+    Row { name: "MOD", orange: false, cells: [
+        m(Slot::ModSel, "Select"), m(Slot::ModSrc, "Source"), m(Slot::ModAmt, "Amount"), m(Slot::ModDst, "Destination"),
+        EMPTY, EMPTY,
+    ]},
+    Row { name: "GLB", orange: true, cells: [
+        c(Slot::Chan, "MIDI Channel", Slot::DevId, "ID"),
+        c(P("cv2_source"), "CV2 Source", P("cv2_amount"), "Amount"),
+        EMPTY, EMPTY, EMPTY, EMPTY,
+    ]},
+    Row { name: "VCA", orange: false, cells: [
+        c(P("volume"), "Volume", P("volume_velo_sens"), "Velo Sens"),
+        m(P("panning"), "Panning"),
+        EMPTY, EMPTY, EMPTY, EMPTY,
+    ]},
+    Row { name: "ARP", orange: false, cells: [
+        c(P("arp_active"), "Active", P("arp_range"), "Range"),
+        c(P("arp_tempo"), "Tempo", P("arp_clock"), "Clock"),
+        m(P("arp_mode"), "Mode"),
+        EMPTY, EMPTY, EMPTY,
+    ]},
+    Row { name: "VCF", orange: false, cells: [
+        c(P("cutoff"), "Cutoff", P("cutoff_keytrack"), "Keytrack"),
+        c(P("cutoff_env1_sens"), "Env1 Sens", P("cutoff_velo_sens"), "Velo Sens"),
+        c(P("cutoff_mod_amount"), "Cutoff Mod", P("cutoff_mod_source"), "Source"),
+        m(P("resonance"), "Resonance"),
+        EMPTY, EMPTY,
+    ]},
+];
+
+fn spec_index(id: &str) -> usize {
+    spec::PARAMS.iter().position(|p| p.id == id).unwrap_or_else(|| panic!("unknown param id {id}"))
+}
+
+/// Resolve a slot to a concrete host parameter (+ its spec, if a program param).
+fn resolve<'a>(slot: Slot, params: &'a PulseParams, state: &GuiState) -> Option<(&'a IntParam, Option<&'static ParamSpec>)> {
+    let prog = |id: &str| {
+        let i = spec_index(id);
+        Some((params.program_param(i), Some(&spec::PARAMS[i])))
     };
-    row(y1, vec![
-        ("OSC 1", 4, 1, &[("osc1_semitone", "Semitone"), ("osc1_tune", "Tune"), ("osc1_shape", "Shape"), ("osc1_pw", "PW")]),
-        ("OSC 2", 6, 1, &[("osc2_semitone", "Semitone"), ("osc2_tune", "Tune"), ("osc2_shape", "Shape"), ("osc2_pw", "PW"), ("osc2_keytrack", "Keytrack"), ("osc2_sync", "Sync")]),
-        ("OSC 3", 3, 1, &[("osc3_semitone", "Semitone"), ("osc3_tune", "Tune"), ("osc3_shape", "Shape")]),
-    ]);
-    row(y2, vec![
-        ("MIX", 5, 1, &[("osc1_level", "Osc 1"), ("osc2_level", "Osc 2"), ("osc3_level", "Osc 3"), ("noise_level", "Noise"), ("ext_level", "Ext In (+)")]),
-        ("LFO 1 / LFO 2", 4, 1, &[("lfo1_speed", "LFO1 Speed"), ("lfo1_shape", "LFO1 Shape"), ("lfo2_speed", "LFO2 Speed"), ("lfo2_delay", "LFO2 Delay")]),
-        ("GLIDE / BEND", 4, 1, &[("portamento_time", "Porta Time"), ("portamento_mode", "Porta Mode"), ("pitchbend_scale", "Bend Range"), ("pitch_mod_source", "Pitch Mod Src")]),
-    ]);
-    row(y3, vec![
-        ("ENV 1  (filter)", 6, 1, &[("env1_attack", "Attack"), ("env1_decay", "Decay"), ("env1_sustain", "Sustain"), ("env1_release", "Release"), ("env1_keytrack", "Keytrack"), ("env1_trigger", "Trigger")]),
-        ("ENV 2  (amp)", 6, 1, &[("env2_attack", "Attack"), ("env2_decay", "Decay"), ("env2_sustain", "Sustain"), ("env2_release", "Release"), ("env2_keytrack", "Keytrack"), ("env2_trigger", "Trigger")]),
-        ("PITCH MOD", 1, 1, &[("pitch_mod_amount", "Amount")]),
-    ]);
-    row(y4, vec![
-        ("VCF", 7, 1, &[("cutoff", "Cutoff"), ("resonance", "Resonance"), ("cutoff_keytrack", "Keytrack"), ("cutoff_env1_sens", "Env1 Sens"), ("cutoff_velo_sens", "Velo Sens"), ("cutoff_mod_source", "Mod Source"), ("cutoff_mod_amount", "Mod Amount")]),
-        ("VCA", 3, 1, &[("volume", "Volume"), ("volume_velo_sens", "Velo Sens"), ("panning", "Pan")]),
-        ("CV OUT 2  (Pulse+)", 2, 1, &[("cv2_source", "Source"), ("cv2_amount", "Amount")]),
-    ]);
-    row(y5, vec![
-        ("MOD MATRIX", 6, 2, &[
-            ("mod1_source", "Mod 1 Src"), ("mod1_amount", "Amount"), ("mod1_dest", "Dest"), ("mod2_source", "Mod 2 Src"), ("mod2_amount", "Amount"), ("mod2_dest", "Dest"),
-            ("mod3_source", "Mod 3 Src"), ("mod3_amount", "Amount"), ("mod3_dest", "Dest"), ("mod4_source", "Mod 4 Src"), ("mod4_amount", "Amount"), ("mod4_dest", "Dest")]),
-        ("ARP", 5, 1, &[("arp_active", "Active"), ("arp_mode", "Mode"), ("arp_range", "Range"), ("arp_clock", "Clock"), ("arp_tempo", "Tempo")]),
-    ]);
-    v
+    match slot {
+        Slot::P(id) => prog(id),
+        Slot::Chan => Some((&params.midi_channel, None)),
+        Slot::DevId => Some((&params.device_id, None)),
+        Slot::ModSrc => prog(&format!("mod{}_source", state.mod_slot + 1)),
+        Slot::ModAmt => prog(&format!("mod{}_amount", state.mod_slot + 1)),
+        Slot::ModDst => prog(&format!("mod{}_dest", state.mod_slot + 1)),
+        Slot::ModSel | Slot::None => None,
+    }
 }
+
+fn is_enum(sp: Option<&ParamSpec>) -> bool {
+    matches!(sp.map(|s| s.kind), Some(Kind::Enum | Kind::ModSource | Kind::ModDest))
+}
+
+fn value_text(p: &IntParam, sp: Option<&ParamSpec>) -> String {
+    match sp {
+        Some(s) => s.display(p.value().clamp(0, 127) as u8),
+        None => p.value().to_string(),
+    }
+}
+
+fn show_value(state: &mut GuiState, sp: &ParamSpec, v: i32, now: f64) {
+    let txt = match sp.kind {
+        Kind::Enum | Kind::ModSource | Kind::ModDest => format!("{:>3}", v - sp.raw_range().0 as i32),
+        _ => sp.display(v.clamp(0, 127) as u8),
+    };
+    state.display = txt;
+    state.display_at = now;
+}
+
+fn set(p: &IntParam, setter: &ParamSetter, v: i32) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+fn range_of(p: &IntParam) -> (i32, i32) {
+    match p.range() {
+        IntRange::Linear { min, max } => (min, max),
+        _ => (0, 127),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+const PANEL_RECT: Rect = Rect { min: Pos2::new(8.0, 8.0), max: Pos2::new(WIDTH as f32 - 8.0, 530.0) };
+const OVAL_RECT: Rect = Rect { min: Pos2::new(56.0, 16.0), max: Pos2::new(592.0, 292.0) };
+const DISPLAY_RECT: Rect = Rect { min: Pos2::new(255.0, 100.0), max: Pos2::new(375.0, 162.0) };
+const MATRIX_X: f32 = 650.0;
+const MATRIX_Y: f32 = 22.0;
+const COL_W: f32 = 118.0;
+const ROW_H: f32 = 34.0;
+const LED_X: f32 = 632.0;
+const NAME_W: f32 = 54.0;
+const POT_Y: f32 = 462.0;
+const POT_R: f32 = 30.0;
+
+fn cell_rect(row: usize, col: usize) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(MATRIX_X + col as f32 * COL_W, MATRIX_Y + row as f32 * ROW_H),
+        Vec2::new(COL_W, ROW_H),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
 
 fn draw(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState) {
-    header(ui, params, shared, setter, state);
-    for s in sections() {
-        section_frame(ui, &s);
-        for (i, (id, short)) in s.items.iter().enumerate() {
-            let idx = spec::PARAMS.iter().position(|p| p.id == *id).expect("param id");
-            let sp = &spec::PARAMS[idx];
-            let p = params.program_param(idx);
-            let (col, row) = (i % s.cols, i / s.cols);
-            let cx = s.rect.min.x + 8.0 + COL_W * col as f32 + COL_W / 2.0;
-            let cy = s.rect.min.y + 18.0 + ROW_H * row as f32 + ROW_H / 2.0;
-            match sp.kind {
-                Kind::Enum | Kind::ModSource | Kind::ModDest => dropdown(ui, Pos2::new(cx, cy), short, sp, p, setter, idx),
-                _ => knob(ui, Pos2::new(cx, cy), 20.0, short, p, setter),
+    let now = ui.input(|i| i.time);
+    panel_background(ui);
+    oval_section(ui, params, state);
+    keys_section(ui, state, now);
+    logos(ui);
+    matrix(ui, params, setter, state, now);
+    pots(ui, params, setter, state, now);
+    utility_strip(ui, params, shared, setter, state, now);
+    popup_menu(ui, params, setter, state, now);
+}
+
+fn panel_background(ui: &mut Ui) {
+    let p = ui.painter();
+    // rack-ear screws
+    for &(x, y) in &[(20.0, 20.0), (20.0, 518.0), (WIDTH as f32 - 20.0, 20.0), (WIDTH as f32 - 20.0, 518.0)] {
+        p.circle_filled(Pos2::new(x, y), 5.0, Color32::from_rgb(0x8a, 0x8c, 0x90));
+        p.circle_stroke(Pos2::new(x, y), 5.0, Stroke::new(1.0, Color32::from_rgb(0x60, 0x62, 0x66)));
+        p.line_segment([Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)], Stroke::new(1.0, Color32::from_rgb(0x50, 0x52, 0x56)));
+    }
+    let inner = PANEL_RECT.shrink2(Vec2::new(24.0, 0.0));
+    p.rect_filled(inner, CornerRadius::same(3), PANEL);
+    // very subtle Nextel speckle
+    let mut seed: u32 = 0x9e37_79b9;
+    for _ in 0..1400 {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        let x = inner.min.x + (seed % 10_000) as f32 / 10_000.0 * inner.width();
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        let y = inner.min.y + (seed % 10_000) as f32 / 10_000.0 * inner.height();
+        p.circle_filled(Pos2::new(x, y), 0.7, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 14));
+    }
+    p.rect_stroke(inner, CornerRadius::same(3), Stroke::new(1.0, PANEL_DARK), StrokeKind::Inside);
+}
+
+fn ellipse_points(r: Rect, n: usize) -> Vec<Pos2> {
+    let c = r.center();
+    let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            Pos2::new(c.x + rx * a.cos(), c.y + ry * a.sin())
+        })
+        .collect()
+}
+
+fn oval_section(ui: &mut Ui, params: &PulseParams, state: &GuiState) {
+    let p = ui.painter();
+    p.add(Shape::closed_line(ellipse_points(OVAL_RECT, 160), Stroke::new(2.5, ORANGE)));
+    p.add(Shape::closed_line(ellipse_points(OVAL_RECT.shrink(4.0), 160), Stroke::new(1.0, ORANGE_DIM)));
+
+    // headings
+    p.text(Pos2::new(110.0, 48.0), Align2::LEFT_CENTER, "MOD SOURCES", FontId::proportional(11.5), ORANGE);
+    p.text(Pos2::new(520.0, 48.0), Align2::RIGHT_CENTER, "DESTINATIONS", FontId::proportional(12.0), ORANGE);
+
+    // currently selected mod slot's source / destination get highlighted
+    let src_i = spec_index(&format!("mod{}_source", state.mod_slot + 1));
+    let dst_i = spec_index(&format!("mod{}_dest", state.mod_slot + 1));
+    let cur_src = params.program_param(src_i).value().clamp(0, 15) as usize;
+    let cur_dst = params.program_param(dst_i).value().clamp(0, 15) as usize;
+
+    let list = |p: &egui::Painter, x: f32, items: &[&str; 16], cur: usize| {
+        for (i, name) in items.iter().enumerate() {
+            let y = 62.0 + i as f32 * 13.4;
+            let hl = i == cur;
+            if hl {
+                p.rect_filled(Rect::from_min_size(Pos2::new(x - 3.0, y - 6.0), Vec2::new(120.0, 13.0)), CornerRadius::same(2), Color32::from_rgba_unmultiplied(0xf0, 0x8c, 0x1e, 40));
+            }
+            p.text(Pos2::new(x + 12.0, y), Align2::RIGHT_CENTER, format!("{i}"), FontId::monospace(8.5), if hl { ORANGE } else { SILK_DIM });
+            p.text(Pos2::new(x + 17.0, y), Align2::LEFT_CENTER, *name, FontId::proportional(9.0), if hl { SILK } else { SILK_DIM });
+        }
+    };
+    list(p, 100.0, &MOD_SOURCES, cur_src);
+    list(p, 400.0, &MOD_DESTS, cur_dst);
+
+    // display
+    p.rect_filled(DISPLAY_RECT.expand(4.0), CornerRadius::same(4), PANEL_DARK);
+    p.rect_filled(DISPLAY_RECT, CornerRadius::same(2), DISPLAY_BG);
+    seven_segment(p, DISPLAY_RECT, &state.display);
+    p.text(Pos2::new(DISPLAY_RECT.center().x, DISPLAY_RECT.max.y + 12.0), Align2::CENTER_CENTER, "Select                 Value", FontId::proportional(9.0), SILK_DIM);
+}
+
+/// 4-digit 7-segment rendering (digits, '-', a few letters, decimal point).
+fn seven_segment(p: &egui::Painter, r: Rect, text: &str) {
+    let chars: Vec<char> = text.chars().filter(|c| *c != ' ').collect();
+    let mut cells: Vec<(char, bool)> = Vec::new();
+    for ch in chars {
+        if ch == '.' {
+            if let Some(last) = cells.last_mut() { last.1 = true; continue; }
+        }
+        cells.push((ch, false));
+    }
+    while cells.len() < 3 { cells.insert(0, (' ', false)); }
+    let n = cells.len().max(3);
+    let dw = (r.width() - 16.0) / n as f32;
+    let dh = r.height() - 18.0;
+    let seg_w = dw * 0.58;
+    let thick = 3.2;
+    let on = LED_RED;
+    let off = LED_OFF;
+    for (i, (ch, dot)) in cells.iter().enumerate() {
+        let x0 = r.min.x + 8.0 + i as f32 * dw + (dw - seg_w) / 2.0 - 3.0;
+        let y0 = r.min.y + 9.0;
+        let segs = segments(*ch);
+        let h = dh / 2.0;
+        // a b c d e f g
+        let lines = [
+            (Pos2::new(x0, y0), Pos2::new(x0 + seg_w, y0)),                                   // a
+            (Pos2::new(x0 + seg_w, y0), Pos2::new(x0 + seg_w, y0 + h)),                       // b
+            (Pos2::new(x0 + seg_w, y0 + h), Pos2::new(x0 + seg_w, y0 + dh)),                  // c
+            (Pos2::new(x0, y0 + dh), Pos2::new(x0 + seg_w, y0 + dh)),                         // d
+            (Pos2::new(x0, y0 + h), Pos2::new(x0, y0 + dh)),                                  // e
+            (Pos2::new(x0, y0), Pos2::new(x0, y0 + h)),                                       // f
+            (Pos2::new(x0, y0 + h), Pos2::new(x0 + seg_w, y0 + h)),                           // g
+        ];
+        for (k, (a, b)) in lines.iter().enumerate() {
+            let lit = segs & (1 << k) != 0;
+            let sh = 1.6; // slanted italic look
+            let a2 = Pos2::new(a.x + sh * (1.0 - (a.y - y0) / dh), a.y);
+            let b2 = Pos2::new(b.x + sh * (1.0 - (b.y - y0) / dh), b.y);
+            p.line_segment([a2, b2], Stroke::new(thick, if lit { on } else { off }));
+            if lit {
+                p.line_segment([a2, b2], Stroke::new(thick + 3.0, Color32::from_rgba_unmultiplied(0xff, 0x30, 0x20, 40)));
+            }
+        }
+        let dp = Pos2::new(x0 + seg_w + 5.0, y0 + dh);
+        p.circle_filled(dp, 1.8, if *dot { on } else { off });
+    }
+}
+
+/// Segment bitmask: a=1 b=2 c=4 d=8 e=16 f=32 g=64.
+fn segments(c: char) -> u8 {
+    match c {
+        '0' => 0x3F, '1' => 0x06, '2' => 0x5B, '3' => 0x4F, '4' => 0x66, '5' => 0x6D, '6' => 0x7D, '7' => 0x07, '8' => 0x7F, '9' => 0x6F,
+        '-' => 0x40, 'A' | 'a' => 0x77, 'b' => 0x7C, 'C' => 0x39, 'c' => 0x58, 'd' => 0x5E, 'E' | 'e' => 0x79, 'F' | 'f' => 0x71,
+        'H' => 0x76, 'h' => 0x74, 'L' => 0x38, 'n' => 0x54, 'o' => 0x5C, 'O' => 0x3F, 'P' | 'p' => 0x73, 'r' | 'R' => 0x50,
+        'S' | 's' => 0x6D, 't' => 0x78, 'u' | 'U' => 0x3E, 'y' => 0x6E, 'i' | 'I' => 0x04, 'G' | 'g' => 0x3D, 'J' => 0x1E,
+        '+' => 0x00, _ => 0x00,
+    }
+}
+
+fn round_key(ui: &mut Ui, center: Pos2, r: f32, color: Color32, glyph: &str) -> egui::Response {
+    let resp = ui.allocate_rect(Rect::from_center_size(center, Vec2::splat(r * 2.0)), Sense::click());
+    let p = ui.painter();
+    p.circle_filled(center + Vec2::new(0.0, 1.5), r + 1.0, PANEL_DARK);
+    let c = if resp.is_pointer_button_down_on() { color.gamma_multiply(0.7) } else if resp.hovered() { color.gamma_multiply(1.15) } else { color };
+    p.circle_filled(center, r, c);
+    p.circle_stroke(center, r, Stroke::new(1.0, Color32::from_black_alpha(120)));
+    p.circle_filled(center - Vec2::new(0.0, r * 0.35), r * 0.45, Color32::from_white_alpha(18));
+    if !glyph.is_empty() {
+        p.text(center, Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), Color32::from_rgb(0x1a, 0x1a, 0x1a));
+    }
+    resp
+}
+
+fn legend(ui: &Ui, pos: Pos2, main: &str, shift: &str) {
+    let p = ui.painter();
+    p.text(pos, Align2::CENTER_CENTER, main, FontId::proportional(10.0), SILK);
+    if !shift.is_empty() {
+        p.text(pos + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, shift, FontId::proportional(10.0), ORANGE);
+    }
+}
+
+fn keys_section(ui: &mut Ui, state: &mut GuiState, now: f64) {
+    // ▼ ▲ scroll keys under the display
+    let y = 326.0;
+    let down = round_key(ui, Pos2::new(262.0, y), 15.0, KEY_GREY, "▼");
+    legend(ui, Pos2::new(262.0, y + 27.0), "", "Store");
+    let up = round_key(ui, Pos2::new(362.0, y), 15.0, KEY_GREY, "▲");
+    legend(ui, Pos2::new(362.0, y + 27.0), "", "Compare");
+    // On the editor, ▼/▲ step the lit matrix row (hardware: program select).
+    if down.clicked() { state.row = (state.row + 1) % ROWS.len(); }
+    if up.clicked() { state.row = (state.row + ROWS.len() - 1) % ROWS.len(); }
+
+    // Shift and Mode keys, MIDI LED
+    let shift = round_key(ui, Pos2::new(470.0, y), 15.0, if state.shift { ORANGE } else { KEY_GREY }, "");
+    legend(ui, Pos2::new(470.0, y + 27.0), "", "Shift");
+    if shift.clicked() { state.shift = !state.shift; }
+    let mode = round_key(ui, Pos2::new(540.0, y), 15.0, KEY_BLUE, "");
+    legend(ui, Pos2::new(540.0, y + 27.0), "Mode", "Dump");
+    if mode.clicked() { state.row = (state.row + 1) % ROWS.len(); }
+
+    let p = ui.painter();
+    let midi_on = (now * 2.0).fract() < 0.08; // placeholder activity blink
+    p.circle_filled(Pos2::new(612.0, 326.0), 3.5, if midi_on { LED_RED } else { LED_OFF });
+    p.text(Pos2::new(612.0, 340.0), Align2::CENTER_CENTER, "MIDI", FontId::proportional(9.0), SILK_DIM);
+}
+
+fn logos(ui: &mut Ui) {
+    let p = ui.painter();
+    // "Pulse" wordmark, orange italic-ish with orange underline flare
+    let pos = Pos2::new(60.0, 420.0);
+    p.text(pos + Vec2::new(2.0, 2.0), Align2::LEFT_CENTER, "Pulse", FontId::proportional(54.0), Color32::from_black_alpha(90));
+    p.text(pos, Align2::LEFT_CENTER, "Pulse", FontId::proportional(54.0), ORANGE);
+    p.text(pos + Vec2::new(150.0, -14.0), Align2::LEFT_CENTER, "+", FontId::proportional(34.0), SILK);
+    let mut x = 62.0;
+    for ch in "SYNTHESIZER".chars() {
+        p.text(Pos2::new(x, 460.0), Align2::LEFT_CENTER, ch.to_string(), FontId::proportional(11.0), SILK);
+        x += 14.5;
+    }
+    // waldorf emblem + wordmark
+    let c = Pos2::new(392.0, 500.0);
+    p.circle_stroke(c, 9.0, Stroke::new(2.0, SILK));
+    p.add(Shape::line(
+        (0..=12).map(|i| { let t = i as f32 / 12.0; Pos2::new(c.x - 7.0 + 14.0 * t, c.y + (t * std::f32::consts::TAU).sin() * 4.0) }).collect(),
+        Stroke::new(1.6, SILK),
+    ));
+    p.text(c + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "waldorf", FontId::proportional(22.0), SILK);
+}
+
+fn matrix(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    for (ri, row) in ROWS.iter().enumerate() {
+        let y = MATRIX_Y + ri as f32 * ROW_H;
+        // row LED
+        let led = Pos2::new(LED_X, y + ROW_H / 2.0);
+        let lit = ri == state.row;
+        let blink = lit && state.shift && (now * 3.0).fract() < 0.5;
+        let led_resp = ui.allocate_rect(Rect::from_center_size(led, Vec2::splat(14.0)), Sense::click());
+        if led_resp.clicked() { state.row = ri; }
+        let p = ui.painter();
+        p.circle_filled(led, 4.5, PANEL_DARK);
+        p.circle_filled(led, 3.2, if lit && !blink { LED_RED } else { LED_OFF });
+        if lit && !blink {
+            p.circle_filled(led, 7.0, Color32::from_rgba_unmultiplied(0xff, 0x30, 0x20, 28));
+        }
+        // row name box
+        let nb = Rect::from_min_size(Pos2::new(MATRIX_X + 6.0 * COL_W + 6.0, y + 4.0), Vec2::new(NAME_W, ROW_H - 8.0));
+        let name_resp = ui.allocate_rect(nb, Sense::click());
+        if name_resp.clicked() { state.row = ri; }
+        let p = ui.painter();
+        if row.orange {
+            p.rect_filled(nb, CornerRadius::same(2), ORANGE);
+            p.text(nb.center(), Align2::CENTER_CENTER, row.name, FontId::proportional(11.0), PANEL_DARK);
+        } else {
+            p.rect_filled(nb, CornerRadius::same(2), if lit { SILK } else { Color32::TRANSPARENT });
+            p.rect_stroke(nb, CornerRadius::same(2), Stroke::new(1.0, SILK), StrokeKind::Inside);
+            p.text(nb.center(), Align2::CENTER_CENTER, row.name, FontId::proportional(11.0), if lit { PANEL_DARK } else { SILK });
+        }
+        // cells
+        for (ci, cell) in row.cells.iter().enumerate() {
+            let r = cell_rect(ri, ci);
+            let p = ui.painter();
+            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, SILK_DIM.gamma_multiply(0.8)), StrokeKind::Inside);
+            if cell.main.0 == Slot::None && cell.shift.0 == Slot::None {
+                continue;
+            }
+            draw_cell(ui, r, cell, params, setter, state, now, ri);
+        }
+    }
+}
+
+fn draw_cell(ui: &mut Ui, r: Rect, cell: &Cell, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64, ri: usize) {
+    let p = ui.painter();
+    let has_shift = cell.shift.0 != Slot::None;
+    // legend line: "Main / Shift"
+    let f = FontId::proportional(10.5);
+    let main_w = p.layout_no_wrap(cell.main.1.to_string(), f.clone(), SILK).size().x;
+    let x = r.min.x + 5.0;
+    let ly = r.min.y + 9.0;
+    p.text(Pos2::new(x, ly), Align2::LEFT_CENTER, cell.main.1, f.clone(), SILK);
+    if has_shift {
+        p.text(Pos2::new(x + main_w + 2.0, ly), Align2::LEFT_CENTER, "/", f.clone(), SILK_DIM);
+        p.text(Pos2::new(x + main_w + 8.0, ly), Align2::LEFT_CENTER, cell.shift.1, f.clone(), ORANGE);
+    }
+    // value readouts
+    let vy = r.min.y + 18.0;
+    let vh = ROW_H - 22.0;
+    if has_shift {
+        let half = (r.width() - 10.0) / 2.0;
+        value_box(ui, Rect::from_min_size(Pos2::new(r.min.x + 4.0, vy), Vec2::new(half - 1.0, vh)), cell.main.0, SILK, params, setter, state, now, ri, 0);
+        value_box(ui, Rect::from_min_size(Pos2::new(r.min.x + 5.0 + half, vy), Vec2::new(half - 1.0, vh)), cell.shift.0, ORANGE, params, setter, state, now, ri, 1);
+    } else {
+        value_box(ui, Rect::from_min_size(Pos2::new(r.min.x + 4.0, vy), Vec2::new(r.width() - 8.0, vh)), cell.main.0, SILK, params, setter, state, now, ri, 0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn value_box(ui: &mut Ui, r: Rect, slot: Slot, color: Color32, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64, ri: usize, which: usize) {
+    let resp = ui.allocate_rect(r, Sense::click_and_drag());
+    let id = Id::new(("cell", ri, r.min.x as i32, which));
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(2), VALUE_BG);
+    let hovered = resp.hovered() || resp.dragged();
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, if hovered { color } else { Color32::from_white_alpha(14) }), StrokeKind::Inside);
+
+    if resp.clicked() || resp.drag_started() {
+        state.row = ri;
+    }
+
+    if slot == Slot::ModSel {
+        let txt = format!("Mod {}", state.mod_slot + 1);
+        p.text(r.center(), Align2::CENTER_CENTER, txt, FontId::monospace(10.5), color);
+        if resp.clicked() { state.mod_slot = (state.mod_slot + 1) % 4; }
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if resp.hovered() && scroll != 0.0 {
+            state.mod_slot = ((state.mod_slot as i32 - scroll.signum() as i32).rem_euclid(4)) as usize;
+        }
+        return;
+    }
+
+    let Some((param, sp)) = resolve(slot, params, state) else { return };
+    let (lo, hi) = range_of(param);
+    let txt = value_text(param, sp);
+    p.text(r.center(), Align2::CENTER_CENTER, &txt, FontId::monospace(10.5), color);
+
+    if is_enum(sp) {
+        p.text(Pos2::new(r.max.x - 5.0, r.center().y), Align2::RIGHT_CENTER, "▾", FontId::proportional(9.0), color.gamma_multiply(0.7));
+        if resp.clicked() {
+            state.popup = Some((id, r));
+        }
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if resp.hovered() && scroll != 0.0 {
+            let v = (param.value() - scroll.signum() as i32).clamp(lo, hi);
+            set(param, setter, v);
+            if let Some(s) = sp { show_value(state, s, v, now); }
+        }
+        return;
+    }
+
+    if resp.drag_started() { setter.begin_set_parameter(param); }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        let fine = ui.input(|i| i.modifiers.shift);
+        let step = if fine { 0.12 } else { 0.5 };
+        let acc_id = id.with("acc");
+        let acc: f32 = ui.ctx().data_mut(|d| *d.get_temp_mut_or(acc_id, 0.0f32));
+        let mut total = acc - d.y * step + d.x * step * 0.5;
+        let whole = total.trunc() as i32;
+        total -= whole as f32;
+        ui.ctx().data_mut(|d| d.insert_temp(acc_id, total));
+        if whole != 0 {
+            let v = (param.value() + whole).clamp(lo, hi);
+            setter.set_parameter(param, v);
+            if let Some(s) = sp { show_value(state, s, v, now); } else { state.display = format!("{v:>3}"); state.display_at = now; }
+        }
+    }
+    if resp.drag_stopped() { setter.end_set_parameter(param); }
+    if resp.double_clicked() {
+        let v = param.default_plain_value();
+        set(param, setter, v);
+        if let Some(s) = sp { show_value(state, s, v, now); }
+    }
+    let scroll = ui.input(|i| i.raw_scroll_delta.y);
+    if resp.hovered() && scroll != 0.0 {
+        let v = (param.value() + scroll.signum() as i32).clamp(lo, hi);
+        set(param, setter, v);
+        if let Some(s) = sp { show_value(state, s, v, now); }
+    }
+}
+
+/// Enum chooser anchored to a value box.
+fn popup_menu(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    let Some((id, anchor)) = state.popup else { return };
+    // Find which slot this anchor belongs to by re-walking the matrix.
+    let mut target: Option<Slot> = None;
+    'outer: for (ri, row) in ROWS.iter().enumerate() {
+        for (ci, cell) in row.cells.iter().enumerate() {
+            let r = cell_rect(ri, ci);
+            if r.contains(anchor.center()) {
+                let has_shift = cell.shift.0 != Slot::None;
+                target = Some(if has_shift && anchor.center().x > r.center().x { cell.shift.0 } else { cell.main.0 });
+                break 'outer;
             }
         }
     }
+    let Some(slot) = target else { state.popup = None; return };
+    let Some((param, Some(sp))) = resolve(slot, params, state) else { state.popup = None; return };
+    let (lo, hi) = sp.raw_range();
+    let current = param.value().clamp(lo as i32, hi as i32) as u8;
+
+    let mut close = false;
+    let area = egui::Area::new(id.with("popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(anchor.min.x, anchor.max.y + 2.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(PANEL_DARK)
+                .stroke(Stroke::new(1.0, ORANGE))
+                .show(ui, |ui| {
+                    ui.set_min_width(anchor.width().max(110.0));
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for raw in lo..=hi {
+                            let label = egui::RichText::new(sp.display(raw)).size(11.0).color(if raw == current { ORANGE } else { SILK });
+                            if ui.selectable_label(raw == current, label).clicked() {
+                                set(param, setter, raw as i32);
+                                show_value(state, sp, raw as i32, now);
+                                close = true;
+                            }
+                        }
+                    });
+                });
+        });
+    let clicked_outside = ui.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !anchor.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)));
+    if close || clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.popup = None;
+    }
 }
 
-fn section_frame(ui: &mut Ui, s: &Section) {
+fn pots(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    let row = &ROWS[state.row];
+    for ci in 0..6 {
+        let center = Pos2::new(MATRIX_X + ci as f32 * COL_W + COL_W / 2.0, POT_Y);
+        let cell = &row.cells[ci];
+        let (slot, label) = if state.shift && cell.shift.0 != Slot::None { cell.shift } else { cell.main };
+        let bound = resolve(slot, params, state);
+        knob(ui, center, POT_R, bound, label, state.shift && cell.shift.0 != Slot::None, setter, state, now, ci);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn knob(ui: &mut Ui, center: Pos2, r: f32, bound: Option<(&IntParam, Option<&'static ParamSpec>)>, label: &str, shifted: bool, setter: &ParamSetter, state: &mut GuiState, now: f64, ci: usize) {
+    let rect = Rect::from_center_size(center, Vec2::splat(r * 2.0 + 10.0));
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let p = ui.painter();
-    p.rect_filled(s.rect, CornerRadius::same(6), SECTION);
-    p.rect_stroke(s.rect, CornerRadius::same(6), Stroke::new(1.0, SECTION_EDGE), StrokeKind::Inside);
-    p.rect_filled(Rect::from_min_size(s.rect.min + Vec2::new(8.0, 6.0), Vec2::new(3.0, 10.0)), CornerRadius::ZERO, ACCENT);
-    p.text(s.rect.min + Vec2::new(16.0, 11.0), Align2::LEFT_CENTER, s.title, FontId::proportional(11.0), TEXT);
+    // recess + cap
+    p.circle_filled(center + Vec2::new(0.0, 2.0), r + 4.0, PANEL_DARK);
+    p.circle_filled(center, r + 2.0, Color32::from_rgb(0x15, 0x17, 0x1c));
+    p.circle_filled(center, r, KNOB_CAP_DARK);
+    p.circle_filled(center - Vec2::new(0.0, 1.0), r - 1.5, KNOB_CAP);
+    p.circle_filled(center - Vec2::new(0.0, r * 0.3), r * 0.55, Color32::from_white_alpha(22));
+    // tick scale
+    for i in 0..=10 {
+        let a = 0.75 * std::f32::consts::PI + 1.5 * std::f32::consts::PI * i as f32 / 10.0;
+        let dir = Vec2::new(a.cos(), a.sin());
+        p.line_segment([center + dir * (r + 6.0), center + dir * (r + 10.0)], Stroke::new(1.0, SILK_DIM));
+    }
+
+    let Some((param, sp)) = bound else {
+        p.circle_filled(center, r * 0.08, Color32::from_black_alpha(100));
+        return;
+    };
+    let (lo, hi) = range_of(param);
+    let norm = (param.value() - lo) as f32 / (hi - lo).max(1) as f32;
+    let a = 0.75 * std::f32::consts::PI + 1.5 * std::f32::consts::PI * norm;
+    let dir = Vec2::new(a.cos(), a.sin());
+    p.line_segment([center + dir * (r * 0.35), center + dir * (r * 0.92)], Stroke::new(3.0, Color32::from_rgb(0x1a, 0x1b, 0x20)));
+    if resp.hovered() || resp.dragged() {
+        p.circle_stroke(center, r + 3.0, Stroke::new(1.5, if shifted { ORANGE } else { SILK }));
+    }
+    // label + value under the pot
+    p.text(center + Vec2::new(0.0, r + 20.0), Align2::CENTER_CENTER, label, FontId::proportional(10.0), if shifted { ORANGE } else { SILK_DIM });
+    p.text(center + Vec2::new(0.0, r + 33.0), Align2::CENTER_CENTER, value_text(param, sp), FontId::monospace(10.5), SILK);
+
+    if resp.drag_started() { setter.begin_set_parameter(param); }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        let fine = ui.input(|i| i.modifiers.shift);
+        let step = if fine { 0.12 } else { 0.5 };
+        let acc_id = Id::new(("pot", ci));
+        let acc: f32 = ui.ctx().data_mut(|d| *d.get_temp_mut_or(acc_id, 0.0f32));
+        let mut total = acc - d.y * step + d.x * step * 0.5;
+        let whole = total.trunc() as i32;
+        total -= whole as f32;
+        ui.ctx().data_mut(|d| d.insert_temp(acc_id, total));
+        if whole != 0 {
+            let v = (param.value() + whole).clamp(lo, hi);
+            setter.set_parameter(param, v);
+            if let Some(s) = sp { show_value(state, s, v, now); } else { state.display = format!("{v:>3}"); state.display_at = now; }
+        }
+    }
+    if resp.drag_stopped() { setter.end_set_parameter(param); }
+    if resp.double_clicked() {
+        let v = param.default_plain_value();
+        set(param, setter, v);
+        if let Some(s) = sp { show_value(state, s, v, now); }
+    }
+    let scroll = ui.input(|i| i.raw_scroll_delta.y);
+    if resp.hovered() && scroll != 0.0 {
+        let v = (param.value() + scroll.signum() as i32).clamp(lo, hi);
+        set(param, setter, v);
+        if let Some(s) = sp { show_value(state, s, v, now); }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Header: patch name, MIDI ports, actions
+// Utility strip (below the panel): patch name, ports, librarian actions
 // ---------------------------------------------------------------------------
 
-fn header(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState) {
-    let now = ui.input(|i| i.time);
+fn utility_strip(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState, now: f64) {
     if now - state.last_scan > 3.0 {
         state.inputs = midi_io::list_inputs();
         state.outputs = midi_io::list_outputs();
         state.last_scan = now;
     }
-    let rect = Rect::from_min_size(Pos2::new(14.0, 12.0), Vec2::new(WIDTH as f32 - 28.0, 68.0));
-    ui.painter().rect_filled(rect, CornerRadius::same(6), SECTION);
-    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, SECTION_EDGE), StrokeKind::Inside);
-    ui.painter().text(rect.min + Vec2::new(14.0, 20.0), Align2::LEFT_CENTER, "WALDORF PULSE", FontId::proportional(18.0), ACCENT);
-    ui.painter().text(rect.min + Vec2::new(14.0, 44.0), Align2::LEFT_CENTER, "editor & librarian", FontId::proportional(11.0), TEXT_DIM);
+    let rect = Rect::from_min_max(Pos2::new(8.0, 538.0), Pos2::new(WIDTH as f32 - 8.0, HEIGHT as f32 - 8.0));
+    ui.painter().rect_filled(rect, CornerRadius::same(3), PANEL_DARK);
 
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(10.0, 8.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    child.add_space(170.0);
-    child.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.colored_label(TEXT_DIM, "Patch");
-            let mut name = params.patch_name.read().clone();
-            if ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0)).changed() {
-                *params.patch_name.write() = name;
-            }
-            ui.add_space(12.0);
-            ui.colored_label(TEXT_DIM, "Ch");
-            int_drag(ui, &params.midi_channel, setter);
-            ui.colored_label(TEXT_DIM, "Dev ID");
-            int_drag(ui, &params.device_id, setter);
-            ui.add_space(12.0);
-            let mut host = params.host_midi_out.value();
-            if ui.checkbox(&mut host, "Host MIDI out").changed() {
-                setter.begin_set_parameter(&params.host_midi_out);
-                setter.set_parameter(&params.host_midi_out, host);
-                setter.end_set_parameter(&params.host_midi_out);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.colored_label(TEXT_DIM, "To Pulse");
-            port_combo(ui, "out", &state.outputs, &params.midi_out_port, |n| shared.midi.open_output(n), &mut state.status, &shared.midi);
-            ui.colored_label(TEXT_DIM, "From Pulse");
-            port_combo(ui, "in", &state.inputs, &params.midi_in_port, |n| shared.midi.open_input(n), &mut state.status, &shared.midi);
-            ui.add_space(12.0);
-            if ui.button("Send patch").on_hover_text("Program Dump → edit buffer").clicked() {
-                shared.recall_pending.store(true, Ordering::Relaxed);
-                state.status = "sent program dump".into();
-            }
-            if ui.button("Request patch").on_hover_text("ask the Pulse for its edit buffer").clicked() {
-                let dev = params.device_id.value() as u8;
-                let ok = shared.midi.send(&sysex::simple_request(dev, sysex::Func::ControllerDumpRequest));
-                state.status = if ok { "requested controller dump".into() } else { "no MIDI output open".into() };
-            }
-            if ui.button("Init").clicked() {
-                for i in 0..spec::NUM_PARAMS {
-                    let p = params.program_param(i);
-                    setter.begin_set_parameter(p);
-                    setter.set_parameter(p, spec::PARAMS[i].default_raw() as i32);
-                    setter.end_set_parameter(p);
-                }
-            }
-            ui.colored_label(TEXT_DIM, &state.status);
-        });
-    });
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.visuals_mut().override_text_color = Some(SILK);
+    child.spacing_mut().item_spacing.x = 8.0;
+    let ui = &mut child;
+
+    ui.colored_label(SILK_DIM, "Patch");
+    let mut name = params.patch_name.read().clone();
+    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
+        *params.patch_name.write() = name;
+    }
+    ui.add_space(10.0);
+    ui.colored_label(SILK_DIM, "To Pulse");
+    port_combo(ui, "out", &state.outputs, &params.midi_out_port, |n| shared.midi.open_output(n), &mut state.status, &shared.midi);
+    ui.colored_label(SILK_DIM, "From Pulse");
+    port_combo(ui, "in", &state.inputs, &params.midi_in_port, |n| shared.midi.open_input(n), &mut state.status, &shared.midi);
+    let mut host = params.host_midi_out.value();
+    if ui.checkbox(&mut host, "Host MIDI out").changed() {
+        setter.begin_set_parameter(&params.host_midi_out);
+        setter.set_parameter(&params.host_midi_out, host);
+        setter.end_set_parameter(&params.host_midi_out);
+    }
+    ui.add_space(10.0);
+    if ui.button("Send patch").on_hover_text("Program Dump → edit buffer").clicked() {
+        shared.recall_pending.store(true, Ordering::Relaxed);
+        state.status = "sent program dump".into();
+    }
+    if ui.button("Request patch").on_hover_text("Controller dump request").clicked() {
+        let dev = params.device_id.value() as u8;
+        let ok = shared.midi.send(&sysex::simple_request(dev, sysex::Func::ControllerDumpRequest));
+        state.status = if ok { "requested controller dump".into() } else { "no MIDI output open".into() };
+    }
+    if ui.button("Init").clicked() {
+        for i in 0..spec::NUM_PARAMS {
+            set(params.program_param(i), setter, spec::PARAMS[i].default_raw() as i32);
+        }
+        state.display = "Init".into();
+    }
+    ui.add_space(10.0);
+    ui.colored_label(SILK_DIM, &state.status);
 }
 
 fn port_combo(
@@ -256,7 +855,7 @@ fn port_combo(
     let mut chosen: Option<String> = None;
     egui::ComboBox::from_id_salt(id)
         .selected_text(if current.is_empty() { "— none —".to_string() } else { current.clone() })
-        .width(200.0)
+        .width(190.0)
         .show_ui(ui, |ui| {
             if ui.selectable_label(current.is_empty(), "— none —").clicked() {
                 chosen = Some(String::new());
@@ -278,102 +877,4 @@ fn port_combo(
             }
         }
     }
-}
-
-fn int_drag(ui: &mut Ui, p: &IntParam, setter: &ParamSetter) {
-    let mut v = p.value();
-    let (lo, hi) = match p.range() { IntRange::Linear { min, max } => (min, max), _ => (0, 127) };
-    let r = ui.add(egui::DragValue::new(&mut v).range(lo..=hi).speed(0.1));
-    if r.drag_started() || r.gained_focus() {
-        setter.begin_set_parameter(p);
-    }
-    if r.changed() {
-        setter.begin_set_parameter(p);
-        setter.set_parameter(p, v);
-        setter.end_set_parameter(p);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Widgets
-// ---------------------------------------------------------------------------
-
-fn label(ui: &Ui, pos: Pos2, text: &str, size: f32, color: Color32) {
-    ui.painter().text(pos, Align2::CENTER_CENTER, text, FontId::proportional(size), color);
-}
-
-fn knob(ui: &mut Ui, center: Pos2, r: f32, title: &str, p: &IntParam, setter: &ParamSetter) {
-    let rect = Rect::from_center_size(center, Vec2::splat(r * 2.0 + 6.0));
-    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
-    let (lo, hi) = match p.range() { IntRange::Linear { min, max } => (min, max), _ => (0, 127) };
-    let span = (hi - lo) as f32;
-    if resp.drag_started() {
-        setter.begin_set_parameter(p);
-    }
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        let fine = ui.input(|i| i.modifiers.shift);
-        let step = if fine { 0.15 } else { 0.6 }; // raw units per pixel
-        let v = p.value() as f32 - d.y * step + d.x * step * 0.5;
-        setter.set_parameter(p, v.round().clamp(lo as f32, hi as f32) as i32);
-    }
-    if resp.drag_stopped() {
-        setter.end_set_parameter(p);
-    }
-    if resp.double_clicked() {
-        setter.begin_set_parameter(p);
-        setter.set_parameter(p, p.default_plain_value());
-        setter.end_set_parameter(p);
-    }
-    let scroll = ui.input(|i| i.raw_scroll_delta.y);
-    if resp.hovered() && scroll != 0.0 {
-        setter.begin_set_parameter(p);
-        setter.set_parameter(p, (p.value() + scroll.signum() as i32).clamp(lo, hi));
-        setter.end_set_parameter(p);
-    }
-    let norm = (p.value() - lo) as f32 / span.max(1.0);
-    let painter = ui.painter();
-    painter.circle_filled(center, r, KNOB);
-    painter.circle_stroke(center, r, Stroke::new(1.5, KNOB_RING));
-    painter.circle_filled(center, r * 0.62, Color32::from_rgb(0x1c, 0x1c, 0x1e));
-    let a0 = 0.75 * std::f32::consts::PI;
-    let a1 = a0 + 1.5 * std::f32::consts::PI * norm;
-    let bipolar = p.default_plain_value() == 64 && lo == 0 && hi == 127 || (lo == 16 && hi == 112);
-    let (arc_from, arc_to) = if bipolar { (a0 + 0.75 * std::f32::consts::PI, a1) } else { (a0, a1) };
-    let steps = 40;
-    let pts: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = arc_from + (arc_to - arc_from) * i as f32 / steps as f32;
-            center + Vec2::new(a.cos(), a.sin()) * (r + 3.0)
-        })
-        .collect();
-    let col = if resp.hovered() || resp.dragged() { ACCENT.gamma_multiply(1.3) } else { ACCENT };
-    if (arc_to - arc_from).abs() > 0.01 {
-        painter.add(Shape::line(pts, Stroke::new(2.5, col)));
-    }
-    let tip = center + Vec2::new(a1.cos(), a1.sin()) * (r * 0.9);
-    let base = center + Vec2::new(a1.cos(), a1.sin()) * (r * 0.4);
-    painter.line_segment([base, tip], Stroke::new(2.5, Color32::WHITE));
-    label(ui, center + Vec2::new(0.0, -r - 13.0), title, 10.0, TEXT_DIM);
-    label(ui, center + Vec2::new(0.0, r + 12.0), &p.to_string(), 10.0, TEXT);
-}
-
-fn dropdown(ui: &mut Ui, center: Pos2, title: &str, sp: &ParamSpec, p: &IntParam, setter: &ParamSetter, idx: usize) {
-    label(ui, center + Vec2::new(0.0, -33.0), title, 10.0, TEXT_DIM);
-    let (lo, hi) = sp.raw_range();
-    let rect = Rect::from_center_size(center + Vec2::new(0.0, 4.0), Vec2::new(COL_W - 8.0, 22.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    let current = p.value().clamp(lo as i32, hi as i32) as u8;
-    egui::ComboBox::from_id_salt(idx)
-        .selected_text(egui::RichText::new(sp.display(current)).size(10.0))
-        .width(rect.width())
-        .show_ui(&mut child, |ui| {
-            for raw in lo..=hi {
-                if ui.selectable_label(raw == current, sp.display(raw)).clicked() {
-                    setter.begin_set_parameter(p);
-                    setter.set_parameter(p, raw as i32);
-                    setter.end_set_parameter(p);
-                }
-            }
-        });
 }
