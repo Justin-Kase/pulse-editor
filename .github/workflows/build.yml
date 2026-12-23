@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14,     name: macos-universal, target: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { os: macos-latest,     name: macos-universal, target: "aarch64-apple-darwin,x86_64-apple-darwin" }
           - { os: windows-latest, name: windows-x64 }
           - { os: ubuntu-latest,  name: linux-x64 }
     runs-on: ${{ matrix.os }}
