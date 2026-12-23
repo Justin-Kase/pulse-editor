@@ -7,6 +7,7 @@
 //! from the Pulse update the parameters (bidirectional editing).
 
 pub mod gui;
+pub mod library;
 pub mod midi_io;
 pub mod params;
 pub mod spec;
@@ -15,7 +16,7 @@ pub mod sysex;
 use midi_io::MidiIo;
 use nih_plug::prelude::*;
 use params::PulseParams;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub struct PulseEditor {
@@ -31,10 +32,16 @@ pub struct PulseEditor {
     /// `GuiContext`; until then it is the bidirectional mirror.
     pub hw_values: Arc<[AtomicI32; spec::NUM_PARAMS]>,
     pub hw_dirty: Arc<AtomicBool>,
+    /// Program dumps received from the hardware, for the librarian (GUI drains).
+    dump_tx: crossbeam_channel::Sender<(u8, bool, sysex::ProgramData)>,
+    dump_rx: crossbeam_channel::Receiver<(u8, bool, sysex::ProgramData)>,
+    /// Incremented on every MIDI message in or out; drives the MIDI LED.
+    pub midi_activity: Arc<AtomicU32>,
 }
 
 impl Default for PulseEditor {
     fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(128);
         Self {
             params: Arc::new(PulseParams::default()),
             midi: Arc::new(MidiIo::default()),
@@ -42,6 +49,9 @@ impl Default for PulseEditor {
             recall_pending: Arc::new(AtomicBool::new(true)),
             hw_values: Arc::new(std::array::from_fn(|_| AtomicI32::new(-1))),
             hw_dirty: Arc::new(AtomicBool::new(false)),
+            dump_tx: tx,
+            dump_rx: rx,
+            midi_activity: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -106,6 +116,8 @@ impl Plugin for PulseEditor {
             hw_values: self.hw_values.clone(),
             hw_dirty: self.hw_dirty.clone(),
             recall_pending: self.recall_pending.clone(),
+            dumps: self.dump_rx.clone(),
+            midi_activity: self.midi_activity.clone(),
         });
         gui::create(self.params.clone(), shared)
     }
@@ -136,6 +148,9 @@ impl Plugin for PulseEditor {
 
         // 2. Incoming MIDI from the direct port.
         let incoming: Vec<Vec<u8>> = self.midi.poll().collect();
+        if !incoming.is_empty() {
+            self.midi_activity.fetch_add(incoming.len() as u32, Ordering::Relaxed);
+        }
         for msg in incoming {
             match msg.first() {
                 Some(&s) if s & 0xF0 == 0xB0 && msg.len() >= 3 => {
@@ -145,10 +160,18 @@ impl Plugin for PulseEditor {
                 }
                 Some(&0xF0) => {
                     let dev = self.params.device_id.value() as u8;
-                    if let Ok(sysex::Incoming::Program { data, .. }) = sysex::parse(&msg, Some(dev)) {
-                        for (i, &raw) in data.iter().enumerate() {
-                            self.apply_incoming(i, raw);
+                    match sysex::parse(&msg, Some(dev)) {
+                        Ok(sysex::Incoming::Program { program, data }) => {
+                            // Edit-buffer dump: mirror into the editor and offer it to the librarian.
+                            for (i, &raw) in data.iter().enumerate() {
+                                self.apply_incoming(i, raw);
+                            }
+                            let _ = self.dump_tx.try_send((program, false, data));
                         }
+                        Ok(sysex::Incoming::ProgramBulk { program, data }) => {
+                            let _ = self.dump_tx.try_send((program, true, data));
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -160,6 +183,7 @@ impl Plugin for PulseEditor {
             let dev = self.params.device_id.value() as u8;
             let data = self.params.snapshot();
             self.midi.send(&sysex::program_dump(dev, 0, &data));
+            self.midi_activity.fetch_add(1, Ordering::Relaxed);
             for (i, &raw) in data.iter().enumerate() {
                 self.last_sent[i] = raw as i32;
                 if host_out {
@@ -179,6 +203,7 @@ impl Plugin for PulseEditor {
                 }
                 let cc = spec::PARAMS[i].cc;
                 self.midi.send_cc(ch, cc, v as u8);
+                self.midi_activity.fetch_add(1, Ordering::Relaxed);
                 if host_out {
                     ctx.send_event(NoteEvent::MidiCC { timing: 0, channel: ch, cc, value: v as f32 / 127.0 });
                 }

@@ -169,6 +169,8 @@ pub struct PulseParams {
     pub midi_in_port: parking_lot::RwLock<String>,
     #[persist = "patch_name"]
     pub patch_name: parking_lot::RwLock<String>,
+    #[persist = "library"]
+    pub library: parking_lot::RwLock<crate::library::Library>,
 }
 
 impl Default for PulseParams {
@@ -249,6 +251,7 @@ impl Default for PulseParams {
             midi_out_port: parking_lot::RwLock::new(String::new()),
             midi_in_port: parking_lot::RwLock::new(String::new()),
             patch_name: parking_lot::RwLock::new("Init".into()),
+            library: parking_lot::RwLock::new(crate::library::Library::default()),
         }
     }
 }

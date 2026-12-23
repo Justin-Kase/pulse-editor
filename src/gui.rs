@@ -13,6 +13,7 @@
 //! parameters here, because nih-plug only allows parameter writes via
 //! `ParamSetter` on the GUI thread.
 
+use crate::library::{Slot as LibSlot, SLOTS};
 use crate::midi_io::{self, MidiIo};
 use crate::params::PulseParams;
 use crate::spec::{self, Kind, ParamSpec, MOD_DESTS, MOD_SOURCES};
@@ -22,7 +23,7 @@ use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub const WIDTH: u32 = 1480;
@@ -52,6 +53,8 @@ pub struct Shared {
     pub hw_values: Arc<[AtomicI32; spec::NUM_PARAMS]>,
     pub hw_dirty: Arc<AtomicBool>,
     pub recall_pending: Arc<AtomicBool>,
+    pub dumps: crossbeam_channel::Receiver<(u8, bool, sysex::ProgramData)>,
+    pub midi_activity: Arc<AtomicU32>,
 }
 
 struct GuiState {
@@ -70,6 +73,24 @@ struct GuiState {
     display_at: f64,
     /// Open enum menu: (unique id, anchor rect).
     popup: Option<(Id, Rect)>,
+    /// Librarian window.
+    library_open: bool,
+    /// Pending slot requests / sends, paced so the Pulse is not flooded.
+    queue: std::collections::VecDeque<Job>,
+    next_job_at: f64,
+    /// MIDI LED: last activity counter seen and when it changed.
+    last_activity: u32,
+    activity_at: f64,
+    /// Which slot the next incoming edit-buffer dump should be stored into (after "Get").
+    capture_slot: Option<usize>,
+    files: Vec<std::path::PathBuf>,
+    files_scanned: f64,
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Request(usize),
+    Send(usize),
 }
 
 impl Default for GuiState {
@@ -85,6 +106,14 @@ impl Default for GuiState {
             display: "P.01".into(),
             display_at: 0.0,
             popup: None,
+            library_open: std::env::var_os("PULSE_EDITOR_SHOW_LIBRARY").is_some(), // debug/screenshot aid
+            queue: Default::default(),
+            next_job_at: 0.0,
+            last_activity: 0,
+            activity_at: -10.0,
+            capture_slot: None,
+            files: vec![],
+            files_scanned: -100.0,
         }
     }
 }
@@ -319,12 +348,203 @@ fn draw(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter
     let now = ui.input(|i| i.time);
     panel_background(ui);
     oval_section(ui, params, state);
-    keys_section(ui, state, now);
+    keys_section(ui, shared, state, now);
     logos(ui);
     matrix(ui, params, setter, state, now);
     pots(ui, params, setter, state, now);
     utility_strip(ui, params, shared, setter, state, now);
     popup_menu(ui, params, setter, state, now);
+    intake_dumps(params, shared, state);
+    run_jobs(params, shared, state, now);
+    librarian(ui, params, shared, setter, state, now);
+}
+
+/// Store program dumps that arrived from the hardware into the library.
+fn intake_dumps(params: &PulseParams, shared: &Shared, state: &mut GuiState) {
+    while let Ok((program, bulk, data)) = shared.dumps.try_recv() {
+        let mut lib = params.library.write();
+        if bulk {
+            lib.store_from_hardware(program, &data);
+            state.status = format!("received P.{:02}", program + 1);
+        } else if let Some(slot) = state.capture_slot.take() {
+            lib.store_from_hardware(slot as u8, &data);
+            state.status = format!("received edit buffer → P.{:02}", slot + 1);
+        } else {
+            state.status = "received edit buffer".into();
+        }
+    }
+}
+
+/// One paced hardware transaction per 120 ms.
+fn run_jobs(params: &PulseParams, shared: &Shared, state: &mut GuiState, now: f64) {
+    if now < state.next_job_at {
+        return;
+    }
+    let Some(job) = state.queue.pop_front() else { return };
+    state.next_job_at = now + 0.12;
+    let dev = params.device_id.value() as u8;
+    match job {
+        Job::Request(i) => {
+            shared.midi.send(&sysex::program_bulk_dump_request(dev, i as u8));
+        }
+        Job::Send(i) => {
+            if let Some(slot) = params.library.read().slot(i) {
+                shared.midi.send(&sysex::program_bulk_dump(dev, i as u8, &slot.program()));
+            }
+        }
+    }
+    shared.midi_activity.fetch_add(1, Ordering::Relaxed);
+    if state.queue.is_empty() {
+        state.status = "transfer done".into();
+    } else {
+        state.status = format!("{} transfers pending", state.queue.len());
+    }
+}
+
+fn load_slot_into_editor(params: &PulseParams, setter: &ParamSetter, slot: &LibSlot) {
+    let data = slot.program();
+    for (i, &raw) in data.iter().enumerate() {
+        set(params.program_param(i), setter, raw as i32);
+    }
+    *params.patch_name.write() = slot.name.clone();
+}
+
+fn librarian(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &ParamSetter, state: &mut GuiState, now: f64) {
+    if !state.library_open {
+        return;
+    }
+    if now - state.files_scanned > 3.0 {
+        state.files = params.library.read().syx_files();
+        state.files_scanned = now;
+    }
+    let dev = params.device_id.value() as u8;
+    let mut open = true;
+    egui::Window::new("Librarian — user memory P.1 … P.40")
+        .open(&mut open)
+        .collapsible(false)
+        .fixed_pos(Pos2::new(20.0, 14.0))
+        .fixed_size(Vec2::new(1400.0, 520.0))
+        .resizable(false)
+        .frame(egui::Frame::window(ui.style()).fill(PANEL_DARK).stroke(Stroke::new(1.5, ORANGE)))
+        .show(ui.ctx(), |ui| {
+            ui.visuals_mut().override_text_color = Some(SILK);
+            ui.horizontal(|ui| {
+                if ui.button("Request bank").on_hover_text("Bulk dump request for all 40 slots").clicked() {
+                    state.queue.extend((0..SLOTS).map(Job::Request));
+                }
+                if ui.button("Send bank").on_hover_text("Write every filled slot into the Pulse's user memory").clicked() {
+                    let lib = params.library.read();
+                    state.queue.extend((0..SLOTS).filter(|&i| lib.slot(i).is_some()).map(Job::Send));
+                }
+                ui.separator();
+                ui.label("Folder");
+                let mut folder = params.library.read().folder.clone();
+                if ui.add(egui::TextEdit::singleline(&mut folder).desired_width(320.0)).changed() {
+                    params.library.write().folder = folder;
+                    state.files_scanned = -100.0;
+                }
+                if ui.button("Export bank .syx").clicked() {
+                    let name = format!("Pulse bank {}", chrono_stamp());
+                    match params.library.read().export_bank(dev, &name) {
+                        Ok(p) => state.status = format!("wrote {}", p.display()),
+                        Err(e) => state.status = format!("export failed: {e}"),
+                    }
+                    state.files_scanned = -100.0;
+                }
+                if ui.button("Export edit buffer .syx").clicked() {
+                    let name = params.patch_name.read().clone();
+                    match params.library.read().export_patch(dev, &name, &params.snapshot()) {
+                        Ok(p) => state.status = format!("wrote {}", p.display()),
+                        Err(e) => state.status = format!("export failed: {e}"),
+                    }
+                    state.files_scanned = -100.0;
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::Grid::new("slots").num_columns(4).spacing(Vec2::new(6.0, 4.0)).show(ui, |ui| {
+                    for i in 0..SLOTS {
+                        slot_cell(ui, params, setter, state, i);
+                        if i % 4 == 3 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.colored_label(SILK_DIM, ".syx files in folder — click to import into the slots above");
+            egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if state.files.is_empty() {
+                        ui.colored_label(SILK_DIM, "— none —");
+                    }
+                    let files = state.files.clone();
+                    for p in files {
+                        let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if ui.selectable_label(false, &label).clicked() {
+                            match std::fs::read(&p) {
+                                Ok(bytes) => {
+                                    let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                    let n = params.library.write().import_syx(&bytes, &stem);
+                                    state.status = format!("imported {n} program(s) from {label}");
+                                }
+                                Err(e) => state.status = format!("{label}: {e}"),
+                            }
+                        }
+                    }
+                });
+            });
+            ui.colored_label(SILK_DIM, &state.status);
+        });
+    let _ = shared;
+    state.library_open = open;
+}
+
+fn chrono_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{secs}")
+}
+
+fn slot_cell(ui: &mut Ui, params: &PulseParams, setter: &ParamSetter, state: &mut GuiState, i: usize) {
+    let existing = params.library.read().slot(i).cloned();
+    egui::Frame::new()
+        .fill(VALUE_BG)
+        .stroke(Stroke::new(1.0, if existing.is_some() { SILK_DIM } else { Color32::from_white_alpha(14) }))
+        .inner_margin(4.0)
+        .corner_radius(3.0)
+        .show(ui, |ui| {
+            ui.set_width(330.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.colored_label(ORANGE, format!("P.{:02}", i + 1));
+                let mut name = existing.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+                let resp = ui.add_enabled(existing.is_some(), egui::TextEdit::singleline(&mut name).desired_width(96.0).hint_text("empty"));
+                if resp.changed() {
+                    if let Some(Some(s)) = params.library.write().slots.get_mut(i) {
+                        s.name = name;
+                    }
+                }
+                if ui.add_enabled(existing.is_some(), egui::Button::new("Load").small()).on_hover_text("Slot → editor (and edit buffer)").clicked() {
+                    if let Some(s) = &existing {
+                        load_slot_into_editor(params, setter, s);
+                        state.status = format!("loaded P.{:02}", i + 1);
+                    }
+                }
+                if ui.add(egui::Button::new("Save").small()).on_hover_text("Editor → slot").clicked() {
+                    let name = params.patch_name.read().clone();
+                    params.library.write().set(i, Some(LibSlot::new(name, &params.snapshot())));
+                }
+                if ui.add(egui::Button::new("Get").small()).on_hover_text("Bulk dump request for this slot").clicked() {
+                    state.queue.push_back(Job::Request(i));
+                }
+                if ui.add_enabled(existing.is_some(), egui::Button::new("Send").small()).on_hover_text("Write slot into the Pulse's user memory").clicked() {
+                    state.queue.push_back(Job::Send(i));
+                }
+                if ui.add_enabled(existing.is_some(), egui::Button::new("✕").small()).on_hover_text("Clear slot (plugin only)").clicked() {
+                    params.library.write().set(i, None);
+                }
+            });
+        });
 }
 
 fn panel_background(ui: &mut Ui) {
@@ -477,7 +697,12 @@ fn legend(ui: &Ui, pos: Pos2, main: &str, shift: &str) {
     }
 }
 
-fn keys_section(ui: &mut Ui, state: &mut GuiState, now: f64) {
+fn keys_section(ui: &mut Ui, shared: &Shared, state: &mut GuiState, now: f64) {
+    let act = shared.midi_activity.load(Ordering::Relaxed);
+    if act != state.last_activity {
+        state.last_activity = act;
+        state.activity_at = now;
+    }
     // ▼ ▲ scroll keys under the display
     let y = 326.0;
     let down = round_key(ui, Pos2::new(262.0, y), 15.0, KEY_GREY, "▼");
@@ -497,7 +722,7 @@ fn keys_section(ui: &mut Ui, state: &mut GuiState, now: f64) {
     if mode.clicked() { state.row = (state.row + 1) % ROWS.len(); }
 
     let p = ui.painter();
-    let midi_on = (now * 2.0).fract() < 0.08; // placeholder activity blink
+    let midi_on = now - state.activity_at < 0.08;
     p.circle_filled(Pos2::new(612.0, 326.0), 3.5, if midi_on { LED_RED } else { LED_OFF });
     p.text(Pos2::new(612.0, 340.0), Align2::CENTER_CENTER, "MIDI", FontId::proportional(9.0), SILK_DIM);
 }
@@ -831,6 +1056,9 @@ fn utility_strip(ui: &mut Ui, params: &PulseParams, shared: &Shared, setter: &Pa
         let dev = params.device_id.value() as u8;
         let ok = shared.midi.send(&sysex::simple_request(dev, sysex::Func::ControllerDumpRequest));
         state.status = if ok { "requested controller dump".into() } else { "no MIDI output open".into() };
+    }
+    if ui.selectable_label(state.library_open, "Library").clicked() {
+        state.library_open = !state.library_open;
     }
     if ui.button("Init").clicked() {
         for i in 0..spec::NUM_PARAMS {
