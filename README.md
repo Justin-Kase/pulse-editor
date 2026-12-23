@@ -29,7 +29,7 @@ machine-readable version lives in [`docs/midi-implementation.md`](docs/midi-impl
 |---|---|---|
 | 0 | Repo, README, MIDI implementation spec extracted from the manual | ✅ |
 | 1 | Parameter model: all 68 program parameters as nih-plug params (`src/spec.rs` table), CC-out on change | ✅ |
-| 1 | MIDI I/O: direct CoreMIDI/WinMM/ALSA port via `midir` (bidirectional) **or** host-routed MIDI out | ✅ (port selection UI pending) |
+| 1 | MIDI I/O: direct CoreMIDI/WinMM/ALSA port via `midir` (bidirectional) **or** host-routed MIDI out | ✅ |
 | 1 | Pulse → plugin sync: incoming CC and Program Dump land in `hw_values` mirror, GUI pushes them into host params | ✅ |
 | 2 | SysEx: Program Dump / Bulk Dump / Global / CV-Gate / Polyphony encode+decode with checksum; all dump requests (`src/sysex.rs`, unit-tested) | ✅ |
 | 2 | Total Recall: on activate send Program Dump to the edit buffer (+ CCs on host out) | ✅ (hardware-untested) |
@@ -69,12 +69,14 @@ Full byte/CC tables → [`docs/midi-implementation.md`](docs/midi-implementation
 └──────────────┘                    └──────────────┘                 └─────────┘
 ```
 
-- `src/params.rs` — one `IntParam`/`EnumParam` per Pulse parameter, each tagged with its CC number and dump byte offset (single source of truth, generated from the spec table).
+- `src/spec.rs` — the 68-row parameter table (id, CC number, dump byte, range, display/parse) — single source of truth, generated from the manual's Appendix B/C.
+- `src/params.rs` — one nih-plug `IntParam` per row (raw 0–127, so host automation == hardware value), plus MIDI channel / device ID / port choice / patch name / librarian bank as persisted state.
 - `src/sysex.rs` — pure encode/decode for every dump type in Appendix C, with the 7‑bit checksum. Unit-tested against byte layouts from the manual.
-- `src/midi_io.rs` — `midir` in/out ports selected from the GUI; falls back to the host's MIDI output when "Host routing" is chosen. Rate-limits SysEx (the Pulse's MIDI buffer is small) and coalesces CC bursts during automation.
-- `src/librarian.rs` — 99-slot bank model (1–40 user, 41–99 factory read-only), `.syx` I/O, library folder scan.
-- `src/gui/` — egui panel mirroring the front-panel matrix.
-- `xtask` — `cargo xtask bundle pulse-editor --release` → `.clap` / `.vst3` / standalone.
+- `src/midi_io.rs` — `midir` in/out ports selected from the GUI; optionally also mirrors CCs to the host's MIDI output.
+- `src/library.rs` — 40-slot user bank (names + data) saved with the project, `.syx` import/export, library folder scan.
+- `src/gui.rs` — egui replica of the front panel + librarian window; also drains hardware→plugin values into host params (nih-plug only allows that on the GUI thread).
+- `src/lib.rs` — plugin glue: CC out on change, CC/SysEx in, total recall on activate.
+- `xtask` — `cargo xtask bundle pulse_editor --release` → `.clap` / `.vst3`.
 
 **Why direct MIDI ports instead of only host routing?** Total recall needs to
 transmit on project load and the editor needs to *receive* from the Pulse for
@@ -87,7 +89,8 @@ one MIDI track (and to avoid the Windows exclusive-port problem).
 ```sh
 rustup default stable
 cargo test                                   # sysex + param-table tests
-cargo xtask bundle pulse-editor --release    # → target/bundled/Pulse Editor.{clap,vst3}
+cargo xtask bundle pulse_editor --release    # → target/bundled/Pulse Editor.{clap,vst3}
+cargo build --release --features standalone --bin pulse-editor   # standalone app
 ```
 
 macOS install:
@@ -102,6 +105,17 @@ cp -r "target/bundled/Pulse Editor.vst3" ~/Library/Audio/Plug-Ins/VST3/
 `clap-validator validate "target/bundled/Pulse Editor.clap"` — all plugin-specific
 tests pass. The 4 `state-*` failures reported by clap-validator 0.4.1 also occur on
 other current nih-plug (git master) plugins and are not specific to this code.
+
+## Using the editor
+
+The panel works like the hardware:
+
+- Click a **row LED** or **row name** (or press **Mode**) to light a parameter level; the **six pots** then edit that row. **Shift** (latches, orange) switches the pots to the orange-lettered parameters.
+- Every matrix cell is also directly editable: drag (⇧ for fine), scroll, double-click to reset; enum cells open a menu.
+- **MOD SOURCES / DESTINATIONS** highlight the selected modulation slot's routing (MOD row → Select).
+- The display shows the last edited value, the MIDI LED shows real in/out traffic.
+- Bottom strip: patch name, **To Pulse / From Pulse** ports, **Host MIDI out**, **Send patch** (program dump → edit buffer), **Request patch** (controller dump), **Library**, **Init**.
+- **Library**: 40 user slots with Load / Save / Get / Send / ✕, Request/Send bank (paced 120 ms), `.syx` import from the library folder, export bank or edit buffer.
 
 ## Hardware setup
 
